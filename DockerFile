@@ -1,0 +1,29 @@
+# Use the official Node.js image as the base image
+FROM node:20-slim
+
+# Set the working directory inside the container
+WORKDIR /usr/src/app
+
+# Install OpenSSL (required by Prisma on slim images)
+RUN apt-get update -y && apt-get install -y openssl
+
+# Copy package.json and package-lock.json first to leverage Docker layer caching
+COPY package*.json ./
+
+# Install dependencies using npm
+RUN npm install
+
+# Copy the rest of the application code
+COPY . .
+
+# Generate Prisma Client (Required for Prisma to work in Docker)
+RUN npx prisma generate
+
+# Generate Prisma Client (Required for Prisma to work in Docker)
+RUN npx prisma db push
+
+# Expose the application port
+EXPOSE 5000
+
+# Start the application using Node
+CMD ["npm", "start"]

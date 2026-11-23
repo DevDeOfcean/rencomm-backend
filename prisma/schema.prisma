@@ -1,0 +1,442 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                     String          @id @default(uuid())
+  name                   String
+  email                  String          @unique
+  password               String
+  phone                  String?
+  role                   Role            @default(staff)
+  employeeId             String?         @unique
+  department             String?
+  joinDate               String
+  permissions            String[]
+  isActive               Boolean         @default(true)
+  createdAt              String
+  updatedAt              String
+  deletedAt              String?
+  refreshToken           String?
+  appRoleId              String?
+  createdById            String?
+  updatedById            String?
+  ownerId                String?
+  qatarId                String?
+  passportFrontDoc       String[]        @default([])
+  passportBackDoc        String[]        @default([])
+  qatarIdDoc             String[]        @default([])
+  otherDocs              String[]        @default([])
+  createdExpenses        Expense[]       @relation("ExpenseCreator")
+  notifications          Notification[]  @relation("UserNotifications")
+  createdProperties      Property[]      @relation("PropertyCreator")
+  updatedProperties      Property[]      @relation("PropertyUpdater")
+  reportedRepairs        RepairRequest[] @relation("CustomerRepairs")
+  assignedRepairs        RepairRequest[] @relation("StaffRepairs")
+  createdRooms           Room[]          @relation("RoomCreator")
+  updatedRooms           Room[]          @relation("RoomUpdater")
+  createdTenantPayments  TenantPayment[] @relation("TenantPaymentCreator")
+  receivedTenantPayments TenantPayment[] @relation("TenantPaymentReceiver")
+  updatedTenantPayments  TenantPayment[] @relation("TenantPaymentUpdater")
+  createdTenants         Tenant[]        @relation("TenantCreator")
+  updatedTenants         Tenant[]        @relation("TenantUpdater")
+  appRole                AppRole?        @relation("UserRole", fields: [appRoleId], references: [id])
+  createdBy              User?           @relation("UserCreator", fields: [createdById], references: [id])
+  createdUsers           User[]          @relation("UserCreator")
+  updatedBy              User?           @relation("UserUpdater", fields: [updatedById], references: [id])
+  updatedUsers           User[]          @relation("UserUpdater")
+
+  @@map("users")
+}
+
+model AppRole {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  permissions String[]
+  createdAt   String
+  updatedAt   String
+  deletedAt   String?
+  createdById String?
+  ownerId     String?
+  users       User[]   @relation("UserRole")
+
+  @@map("app_roles")
+}
+
+model Property {
+  id           String          @id @default(uuid())
+  name         String
+  type         PropertyType
+  address      String?
+  managerName  String?
+  managerPhone String?
+  managerEmail String?
+  status       String?         @default("Active")
+  createdAt    String
+  updatedAt    String
+  deletedAt    String?
+  createdById  String?
+  updatedById  String?
+  ownerId      String?
+  images       String[]
+  amenities    String[]        @default([])
+  expenses     Expense[]
+  floors       Floor[]
+  leases       Lease[]
+  createdBy    User?           @relation("PropertyCreator", fields: [createdById], references: [id])
+  updatedBy    User?           @relation("PropertyUpdater", fields: [updatedById], references: [id])
+  repairs      RepairRequest[]
+  rooms        Room[]
+  tenants      Tenant[]        @relation("PropertyTenants")
+  enquiries    Enquiry[]
+
+  @@map("properties")
+}
+
+model Floor {
+  id         String   @id @default(uuid())
+  number     String
+  propertyId String
+  createdAt  String
+  updatedAt  String
+  deletedAt  String?
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  rooms      Room[]
+
+  @@map("floors")
+}
+
+model Room {
+  id             String          @id @default(uuid())
+  number         String
+  floorName      String?
+  type           String?
+  status         String?
+  defaultRent    Float?
+  defaultDeposit Float?
+  propertyId     String
+  floorId        String?
+  amenities      String[]        @default([])
+  createdAt      String
+  updatedAt      String
+  deletedAt      String?
+  createdById    String?
+  updatedById    String?
+  leases         Lease[]
+  repairs        RepairRequest[]
+  createdBy      User?           @relation("RoomCreator", fields: [createdById], references: [id])
+  floor          Floor?          @relation(fields: [floorId], references: [id], onDelete: Cascade)
+  property       Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  updatedBy      User?           @relation("RoomUpdater", fields: [updatedById], references: [id])
+  tenantPayments TenantPayment[]
+  tenants        Tenant[]        @relation("RoomHistory")
+
+  @@map("rooms")
+}
+
+model Tenant {
+  id                String          @id @default(uuid())
+  name              String
+  email             String?
+  password          String?
+  phone             String
+  qatarId           String?
+  propertyId        String?
+  passportFrontDoc  String[]
+  passportBackDoc   String[]
+  qatarIdDoc        String[]
+  rentAmount        Float?
+  securityDeposit   Float?          @default(0)
+  contractStartDate String?
+  contractEndDate   String?
+  status            TenantStatus    @default(active)
+  isDeleted         Boolean         @default(false)
+  createdAt         String
+  updatedAt         String
+  deletedAt         String?
+  assignedRoomId    String?
+  createdById       String?
+  updatedById       String?
+  ownerId           String?
+  leases            Lease[]
+  amenities         TenantAmenity[]
+  tenantPayments    TenantPayment[]
+  familyMembers     FamilyMember[]
+  enquiries         Enquiry[]
+  repairs           RepairRequest[]
+  assignedRoom      Room?           @relation("RoomHistory", fields: [assignedRoomId], references: [id])
+  createdBy         User?           @relation("TenantCreator", fields: [createdById], references: [id])
+  property          Property?       @relation("PropertyTenants", fields: [propertyId], references: [id])
+  updatedBy         User?           @relation("TenantUpdater", fields: [updatedById], references: [id])
+  notifications     Notification[]  @relation("TenantNotifications")
+
+  @@map("tenants")
+}
+
+model FamilyMember {
+  id          String   @id @default(uuid())
+  tenantId    String
+  name        String
+  relation    String
+  phone       String?
+  documentUrl String?
+  createdAt   String
+  updatedAt   String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("family_members")
+}
+
+model Lease {
+  id              String          @id @default(uuid())
+  tenantId        String
+  roomId          String
+  propertyId      String
+  rentAmount      Float
+  securityDeposit Float           @default(0)
+  startDate       String
+  endDate         String?
+  isRecurring     Boolean         @default(true)
+  status          String          @default("active")
+  createdAt       String
+  updatedAt       String
+  property        Property        @relation(fields: [propertyId], references: [id])
+  room            Room            @relation(fields: [roomId], references: [id])
+  tenant          Tenant          @relation(fields: [tenantId], references: [id])
+  tenantPayments  TenantPayment[]
+
+  @@map("leases")
+}
+
+model TenantAmenity {
+  id          String @id @default(uuid())
+  description String
+  providedAt  String
+  tenantId    String
+  createdAt   String
+  updatedAt   String
+  tenant      Tenant @relation(fields: [tenantId], references: [id])
+
+  @@map("tenant_amenities")
+}
+
+model Settings {
+  id             String  @id @default(uuid())
+  currencyCode   String  @default("QR")
+  currencySymbol String  @default("QR")
+  companyName    String  @default("Ficean SRM")
+  companyLogo    String?
+  address        String?
+  phone          String?
+  email          String?
+  taxId          String?
+  timezone       String  @default("UTC")
+  country        String  @default("US")
+  createdAt      String
+  updatedAt      String
+
+  @@map("settings")
+}
+
+model TenantPayment {
+  id                String  @id @default(uuid())
+  amount            Float
+  paymentMethod     String  @default("cash")
+  isSecurityDeposit Boolean @default(false)
+  paymentDate       String
+  receiptNumber     String? @unique
+  transactionId     String?
+  notes             String?
+  tenantId          String
+  leaseId           String?
+  roomId            String?
+  propertyId        String?
+  createdById       String
+  updatedById       String?
+  receivedById      String?
+  createdAt         String
+  updatedAt         String
+  createdBy         User    @relation("TenantPaymentCreator", fields: [createdById], references: [id])
+  lease             Lease?  @relation(fields: [leaseId], references: [id])
+  receivedBy        User?   @relation("TenantPaymentReceiver", fields: [receivedById], references: [id])
+  room              Room?   @relation(fields: [roomId], references: [id])
+  tenant            Tenant  @relation(fields: [tenantId], references: [id])
+  updatedBy         User?   @relation("TenantPaymentUpdater", fields: [updatedById], references: [id])
+
+  @@index([tenantId, paymentDate])
+  @@map("tenant_payments")
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  title     String
+  message   String
+  type      String   @default("general")
+  isRead    Boolean  @default(false)
+  userId    String?
+  tenantId  String?
+  createdAt String
+  updatedAt String
+  user      User?    @relation("UserNotifications", fields: [userId], references: [id])
+  tenant    Tenant?  @relation("TenantNotifications", fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("notifications")
+}
+
+model RepairRequest {
+  id          String   @id @default(uuid())
+  ticket      String   @unique
+  description String?
+  department  String
+  category    String
+  priority    String   @default("Medium")
+  status      String    @default("Pending")
+  customerId  String?
+  tenantId    String?
+  propertyId  String
+  roomId      String?
+  staffId     String?
+  images           String[]
+  completionImages String[]
+  completionNotes  String?
+  resolvedAt       String?
+  createdAt        String
+  updatedAt        String
+  deletedAt        String?
+  customer         User?     @relation("CustomerRepairs", fields: [customerId], references: [id])
+  tenant           Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property         Property  @relation(fields: [propertyId], references: [id])
+  room             Room?     @relation(fields: [roomId], references: [id])
+  staff            User?     @relation("StaffRepairs", fields: [staffId], references: [id])
+
+  @@map("repair_requests")
+}
+
+model Expense {
+  id          String    @id @default(uuid())
+  title       String
+  category    String
+  amount      Float
+  date        String
+  receipt     String?
+  propertyId  String?
+  createdAt   String
+  updatedAt   String
+  createdById String?
+  createdBy   User?     @relation("ExpenseCreator", fields: [createdById], references: [id])
+  property    Property? @relation(fields: [propertyId], references: [id])
+
+  @@map("expenses")
+}
+
+model Amenity {
+  id               String @id @default(uuid())
+  name             String
+  category         String
+  repairsRequested Int    @default(0)
+  repairsCompleted Int    @default(0)
+  createdAt        String
+  updatedAt        String
+
+  @@map("global_amenities")
+}
+
+model AppSubscription {
+  id        String @id @default(uuid())
+  userId    String
+  planName  String
+  amount    Float
+  status    String
+  startDate String
+  endDate   String
+  createdAt String
+  updatedAt String
+
+  @@map("app_subscriptions")
+}
+
+model SubscriptionPayment {
+  id             String @id @default(uuid())
+  subscriptionId String
+  amount         Float
+  status         String
+  paymentDate    String
+  createdAt      String
+  updatedAt      String
+
+  @@map("subscription_payments")
+}
+
+model SubscriptionPlan {
+  id            String   @id @default(uuid())
+  name          String
+  price         Float
+  currency      String   @default("QR")
+  billingPeriod String   @default("Monthly")
+  properties    Int      @default(0)
+  staff         Int      @default(0)
+  features      String[] @default([])
+  status        String   @default("Active")
+  isPopular     Boolean  @default(false)
+  createdAt     String
+  updatedAt     String
+
+  @@map("subscription_plans")
+}
+
+enum Role {
+  admin
+  staff
+  customer
+}
+
+enum PropertyType {
+  FLAT
+  VILLA
+}
+
+enum TenantStatus {
+  active
+  inactive
+}
+
+enum PaymentMethod {
+  cash
+  online
+}
+
+model Enquiry {
+  id          String    @id @default(uuid())
+  date        String
+  name        String
+  phone       String
+  type        String
+  details     String?
+  status      String    @default("Pending")
+  propertyId  String?
+  property    Property? @relation(fields: [propertyId], references: [id])
+  tenantId    String?
+  tenant      Tenant?   @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  createdAt   String
+  updatedAt   String
+
+  @@map("enquiries")
+}
+
+model Department {
+  id          String   @id @default(uuid())
+  name        String
+  description String?
+  createdAt   String
+  updatedAt   String
+  createdById String?
+  ownerId     String?
+
+  @@map("departments")
+}
