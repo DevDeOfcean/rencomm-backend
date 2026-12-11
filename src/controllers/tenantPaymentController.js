@@ -4,6 +4,8 @@ import PDFDocument from "pdfkit";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { getAccessScopeIds } from "../utils/userPermissions.js";
+import { findLinkedTenantByPhone } from "../utils/tenantLookup.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,13 +42,18 @@ export const addTenantPayment = async (req, res) => {
     } = req.body;
 
     const isTenantUser = req.user && (req.user.role === "tenant" || req.user.role === "customer");
+    const linkedTenant =
+      req.user?.role === "customer"
+        ? await findLinkedTenantByPhone(req.user.phone)
+        : null;
+    const accessScopeIds = getAccessScopeIds(req.user);
     let targetTenantId = tenantId;
 
     let tenant = null;
     if (targetTenantId) {
       tenant = await prisma.tenant.findUnique({
         where: { id: targetTenantId },
-        include: { assignedRoom: true },
+        include: { assignedRoom: { include: { property: true } }, property: true },
       });
     }
 
@@ -75,14 +82,25 @@ export const addTenantPayment = async (req, res) => {
 
     // Role-based validation: Tenants can only pay for themselves; Admins only for their tenants
     if (isTenantUser) {
-      if (tenant.id !== req.user.id && tenant.email !== req.user.email) {
+      if (
+        tenant.id !== req.user.id &&
+        tenant.email !== req.user.email &&
+        linkedTenant?.id !== tenant.id
+      ) {
         return res.status(403).json({
           success: false,
           message: "You can only make payments for your own account",
         });
       }
     } else if (req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      if (tenant.createdById !== req.user.id && tenant.ownerId !== req.user.id) {
+      if (
+        !accessScopeIds.includes(tenant.createdById) &&
+        !accessScopeIds.includes(tenant.ownerId) &&
+        !accessScopeIds.includes(tenant.property?.createdById) &&
+        !accessScopeIds.includes(tenant.property?.ownerId) &&
+        !accessScopeIds.includes(tenant.assignedRoom?.property?.createdById) &&
+        !accessScopeIds.includes(tenant.assignedRoom?.property?.ownerId)
+      ) {
         return res.status(403).json({
           success: false,
           message: "Not authorized to collect payments for this tenant",
@@ -308,6 +326,7 @@ export const getTenantPayments = async (req, res) => {
     const { startDate, endDate, leaseId, page = 1, limit = 10 } = req.query;
 
     const conditions = [{ tenantId }];
+    const accessScopeIds = getAccessScopeIds(req.user);
 
     if (req.query.type === "deposit") {
       conditions.push({ isSecurityDeposit: true });
@@ -322,7 +341,12 @@ export const getTenantPayments = async (req, res) => {
 
     // Role-based validation: Tenants/customers see all their payments; Admins see payments for tenants they manage or payments they received/created
     if (req.user && (req.user.role === "tenant" || req.user.role === "customer")) {
-      const isSelf = tenantId === req.user.id;
+      const linkedTenant =
+        req.user.role === "customer"
+          ? await findLinkedTenantByPhone(req.user.phone)
+          : null;
+      const isSelf =
+        tenantId === req.user.id || linkedTenant?.id === tenantId;
       if (!isSelf) {
         const tenant = await prisma.tenant.findFirst({
           where: {
@@ -345,19 +369,19 @@ export const getTenantPayments = async (req, res) => {
         where: {
           id: tenantId,
           OR: [
-            { createdById: req.user.id },
-            { ownerId: req.user.id },
-            { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } },
-            { assignedRoom: { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } } },
-            { leases: { some: { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } } } },
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+            { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } },
+            { assignedRoom: { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } } },
+            { leases: { some: { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } } } },
           ],
         },
       });
       if (!managesTenant) {
         conditions.push({
           OR: [
-            { receivedById: req.user.id },
-            { createdById: req.user.id },
+            { receivedById: { in: accessScopeIds } },
+            { createdById: { in: accessScopeIds } },
           ],
         });
       }
@@ -485,6 +509,7 @@ export const getPayments = async (req, res) => {
     } = req.query;
 
     const conditions = [];
+    const accessScopeIds = getAccessScopeIds(req.user);
 
     if (tenant) conditions.push({ tenantId: tenant });
     if (lease) conditions.push({ leaseId: lease });
@@ -501,7 +526,10 @@ export const getPayments = async (req, res) => {
     if (req.user.role !== "superadmin" && req.user.role !== "super_admin") {
       const adminProperties = await prisma.property.findMany({
         where: {
-          OR: [{ createdById: req.user.id }, { ownerId: req.user.id }],
+          OR: [
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+          ],
         },
         select: { id: true },
       });
@@ -509,16 +537,16 @@ export const getPayments = async (req, res) => {
 
       conditions.push({
         OR: [
-          { receivedById: req.user.id },
-          { createdById: req.user.id },
+          { receivedById: { in: accessScopeIds } },
+          { createdById: { in: accessScopeIds } },
           { propertyId: { in: propertyIds } },
           {
             tenant: {
               OR: [
-                { createdById: req.user.id },
-                { ownerId: req.user.id },
+                { createdById: { in: accessScopeIds } },
+                { ownerId: { in: accessScopeIds } },
                 { propertyId: { in: propertyIds } },
-                { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } },
+                { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } },
                 { assignedRoom: { propertyId: { in: propertyIds } } },
               ],
             },
@@ -678,8 +706,13 @@ export const downloadReceipt = async (req, res) => {
 
     // Role check: Tenants/customers can only download receipts for their own payments
     if (req.user && (req.user.role === "tenant" || req.user.role === "customer")) {
+      const linkedTenant =
+        req.user.role === "customer"
+          ? await findLinkedTenantByPhone(req.user.phone)
+          : null;
       const isOwner =
         payment.tenantId === req.user.id ||
+        linkedTenant?.id === payment.tenantId ||
         (payment.tenant &&
           (payment.tenant.id === req.user.id ||
             payment.tenant.email === req.user.email));

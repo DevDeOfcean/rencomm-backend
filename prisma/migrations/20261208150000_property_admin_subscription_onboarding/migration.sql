@@ -1,0 +1,3 @@
+ALTER TABLE "users"
+ADD COLUMN IF NOT EXISTS "companyName" TEXT,
+ADD COLUMN IF NOT EXISTS "subscriptionRequired" BOOLEAN NOT NULL DEFAULT false;

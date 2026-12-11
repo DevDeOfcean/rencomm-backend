@@ -13,21 +13,30 @@ import {
   updateProperty,
 } from "../controllers/propertyController.js";
 import { protect, optionalProtect } from "../middleware/auth.js";
-import { checkPermission } from "../middleware/permissions.js";
+import { checkPermission, checkStaffPermission } from "../middleware/permissions.js";
 import { checkSubscriptionLimit } from "../middleware/subscription.js";
-import upload from "../middleware/upload.js";
+import { propertyMediaUpload } from "../middleware/upload.js";
 
 const router = express.Router();
 
 router
   .route("/")
-  .get(optionalProtect, getProperties)
-  .post(protect, checkPermission("add_properties"), checkSubscriptionLimit("add_property"), upload.array("images", 5), createProperty);
+  .get(
+    optionalProtect,
+    checkStaffPermission(
+      "view_properties",
+      "add_tenants",
+      "add_payments",
+      "create_repairs",
+    ),
+    getProperties,
+  )
+  .post(protect, checkPermission("add_properties"), checkSubscriptionLimit("add_property"), propertyMediaUpload, createProperty);
 
 router
   .route("/:id")
-  .get(optionalProtect, getPropertyById)
-  .put(protect, checkPermission("edit_properties"), updateProperty)
+  .get(optionalProtect, checkStaffPermission("view_properties"), getPropertyById)
+  .put(protect, checkPermission("edit_properties"), propertyMediaUpload, updateProperty)
   .delete(protect, checkPermission("delete_properties"), deleteProperty);
 
 router

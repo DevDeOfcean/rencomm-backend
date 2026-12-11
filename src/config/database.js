@@ -66,13 +66,36 @@ const prisma = prismaBase.$extends({
   },
 });
 
+const CONNECT_RETRY_LIMIT = 12;
+const INITIAL_RETRY_DELAY_MS = 1000;
+const MAX_RETRY_DELAY_MS = 10000;
+
+const delay = (milliseconds) =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
+
 const connectDB = async () => {
-  try {
-    await prismaBase.$connect();
-    console.log("✅ PostgreSQL Connected via Prisma");
-  } catch (error) {
-    console.error(`❌ Error connecting to PostgreSQL: ${error.message}`);
-    process.exit(1);
+  let retryDelayMs = INITIAL_RETRY_DELAY_MS;
+
+  for (let attempt = 1; attempt <= CONNECT_RETRY_LIMIT; attempt += 1) {
+    try {
+      await prismaBase.$connect();
+      await prismaBase.$queryRaw`SELECT 1`;
+      console.log("✅ PostgreSQL Connected via Prisma");
+      return;
+    } catch (error) {
+      if (attempt === CONNECT_RETRY_LIMIT) {
+        console.error(
+          `❌ PostgreSQL was unavailable after ${CONNECT_RETRY_LIMIT} attempts: ${error.message}`,
+        );
+        throw error;
+      }
+
+      console.warn(
+        `PostgreSQL unavailable (attempt ${attempt}/${CONNECT_RETRY_LIMIT}); retrying in ${retryDelayMs / 1000}s: ${error.message}`,
+      );
+      await delay(retryDelayMs);
+      retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_DELAY_MS);
+    }
   }
 };
 

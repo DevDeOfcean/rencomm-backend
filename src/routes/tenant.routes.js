@@ -21,7 +21,8 @@ import {
   deleteFamilyMember,
 } from "../controllers/familyMemberController.js";
 import { protect } from "../middleware/auth.js";
-import { checkPermission } from "../middleware/permissions.js";
+import { checkPermission, checkStaffPermission } from "../middleware/permissions.js";
+import { allowTenantSelfOrLinkedCustomerOrPermission } from "../middleware/linkedTenantAccess.js";
 import { checkSubscriptionLimit } from "../middleware/subscription.js";
 
 import upload from "../middleware/upload.js";
@@ -36,7 +37,7 @@ const uploadFields = upload.fields([
 
 router
   .route("/")
-  .get(protect, getTenants)
+  .get(protect, checkStaffPermission("view_tenants", "add_payments"), getTenants)
   .post(protect, checkPermission("add_tenants"), checkSubscriptionLimit('add_tenant'), uploadFields, createTenant);
 
 router.get(
@@ -49,12 +50,7 @@ router.get(
 router.get(
   "/:id/leases",
   protect,
-  (req, res, next) => {
-    if (req.user.role === 'tenant' && req.user.id === req.params.id) {
-      return next();
-    }
-    return checkPermission("view_tenants")(req, res, next);
-  },
+  allowTenantSelfOrLinkedCustomerOrPermission("view_tenants"),
   getLeasesByTenantId,
 );
 
@@ -127,22 +123,12 @@ router
   .route("/:id/family-members")
   .get(
     protect,
-    (req, res, next) => {
-      if (req.user.role === "tenant" && req.user.id === req.params.id) {
-        return next();
-      }
-      return checkPermission("view_tenants")(req, res, next);
-    },
+    allowTenantSelfOrLinkedCustomerOrPermission("view_tenants"),
     getFamilyMembers
   )
   .post(
     protect,
-    (req, res, next) => {
-      if (req.user.role === "tenant" && req.user.id === req.params.id) {
-        return next();
-      }
-      return checkPermission("edit_tenants")(req, res, next);
-    },
+    allowTenantSelfOrLinkedCustomerOrPermission("edit_tenants"),
     upload.single("document"),
     addFamilyMember
   );
@@ -151,23 +137,13 @@ router
   .route("/:id/family-members/:memberId")
   .put(
     protect,
-    (req, res, next) => {
-      if (req.user.role === "tenant" && req.user.id === req.params.id) {
-        return next();
-      }
-      return checkPermission("edit_tenants")(req, res, next);
-    },
+    allowTenantSelfOrLinkedCustomerOrPermission("edit_tenants"),
     upload.single("document"),
     updateFamilyMember
   )
   .delete(
     protect,
-    (req, res, next) => {
-      if (req.user.role === "tenant" && req.user.id === req.params.id) {
-        return next();
-      }
-      return checkPermission("edit_tenants")(req, res, next);
-    },
+    allowTenantSelfOrLinkedCustomerOrPermission("edit_tenants"),
     deleteFamilyMember
   );
 

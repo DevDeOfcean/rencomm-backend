@@ -1,5 +1,6 @@
 import express from "express";
-import { protect, authorize } from "../middleware/auth.js";
+import { protect } from "../middleware/auth.js";
+import { checkPermission } from "../middleware/permissions.js";
 import {
   getRoles,
   getRoleById,
@@ -11,10 +12,16 @@ import {
 const router = express.Router();
 
 router.use(protect);
-router.use(authorize("admin"));
 
-router.route("/").get(getRoles).post(createRole);
+router
+  .route("/")
+  .get(checkPermission("view_roles"), getRoles)
+  .post(checkPermission("add_roles", "manage_roles"), createRole);
 
-router.route("/:id").get(getRoleById).put(updateRole).delete(deleteRole);
+router
+  .route("/:id")
+  .get(checkPermission("view_roles"), getRoleById)
+  .put(checkPermission("edit_roles", "manage_roles"), updateRole)
+  .delete(checkPermission("delete_roles", "manage_roles"), deleteRole);
 
 export default router;

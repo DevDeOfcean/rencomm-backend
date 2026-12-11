@@ -1,4 +1,23 @@
 import { prisma } from "../config/database.js";
+import { getAccessScopeIds } from "../utils/userPermissions.js";
+
+const staffExpenseScope = (user) => {
+  if (user?.role !== "staff") return {};
+  const accessScopeIds = getAccessScopeIds(user);
+  return {
+    OR: [
+      { createdById: { in: accessScopeIds } },
+      {
+        property: {
+          OR: [
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+          ],
+        },
+      },
+    ],
+  };
+};
 
 // @desc    Get all expenses
 // @route   GET /api/expenses
@@ -6,6 +25,7 @@ import { prisma } from "../config/database.js";
 export const getExpenses = async (req, res) => {
   try {
     const expenses = await prisma.expense.findMany({
+      where: staffExpenseScope(req.user),
       orderBy: { createdAt: "desc" },
     });
     res.status(200).json({ success: true, count: expenses.length, expenses });
@@ -20,8 +40,8 @@ export const getExpenses = async (req, res) => {
 // @access  Private
 export const getExpense = async (req, res) => {
   try {
-    const expense = await prisma.expense.findUnique({
-      where: { id: req.params.id },
+    const expense = await prisma.expense.findFirst({
+      where: { id: req.params.id, ...staffExpenseScope(req.user) },
     });
     if (!expense) {
       return res.status(404).json({ success: false, message: "Expense not found" });
@@ -39,6 +59,25 @@ export const getExpense = async (req, res) => {
 export const createExpense = async (req, res) => {
   try {
     const { title, category, amount, date, propertyId } = req.body;
+
+    if (req.user.role === "staff" && propertyId) {
+      const accessScopeIds = getAccessScopeIds(req.user);
+      const property = await prisma.property.findFirst({
+        where: {
+          id: propertyId,
+          OR: [
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+          ],
+        },
+      });
+      if (!property) {
+        return res.status(403).json({
+          success: false,
+          message: "You cannot create expenses for another organization.",
+        });
+      }
+    }
     
     const expense = await prisma.expense.create({
       data: {
@@ -67,8 +106,8 @@ export const updateExpense = async (req, res) => {
   try {
     const { title, category, amount, date, propertyId } = req.body;
 
-    let expense = await prisma.expense.findUnique({
-      where: { id: req.params.id },
+    let expense = await prisma.expense.findFirst({
+      where: { id: req.params.id, ...staffExpenseScope(req.user) },
     });
 
     if (!expense) {
@@ -105,8 +144,8 @@ export const updateExpense = async (req, res) => {
 // @access  Private
 export const deleteExpense = async (req, res) => {
   try {
-    const expense = await prisma.expense.findUnique({
-      where: { id: req.params.id },
+    const expense = await prisma.expense.findFirst({
+      where: { id: req.params.id, ...staffExpenseScope(req.user) },
     });
 
     if (!expense) {

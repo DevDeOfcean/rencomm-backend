@@ -1,0 +1,2 @@
+ALTER TABLE "properties" ADD COLUMN IF NOT EXISTS "amenityIcons" JSONB;
+ALTER TABLE "rooms" ADD COLUMN IF NOT EXISTS "amenityIcons" JSONB;

@@ -3,7 +3,9 @@ import dotenv from "dotenv";
 import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
-import connectDB from "./config/database.js";
+import connectDB, { prisma } from "./config/database.js";
+import { startRepairTimeoutJob } from "./services/repairTimeoutService.js";
+import { startLeaseExpirationJob } from "./services/leaseExpirationService.js";
 
 // Route imports
 import authRoutes from "./routes/auth.routes.js";
@@ -25,14 +27,12 @@ import enquiryRoutes from "./routes/enquiry.routes.js";
 import departmentRoutes from "./routes/department.routes.js";
 import tenantDashboardRoutes from "./routes/tenantDashboard.routes.js";
 import superadminRoutes from "./routes/superadmin.routes.js";
+import adRoutes from "./routes/ad.routes.js";
 
 // Config
 dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Connect to Database
-connectDB();
 
 const app = express();
 
@@ -64,10 +64,24 @@ app.use("/api/subscriptions", appSubscriptionRoutes);
 app.use("/api/enquiries", enquiryRoutes);
 app.use("/api/departments", departmentRoutes);
 app.use("/api/superadmin", superadminRoutes);
+app.use("/api/ads", adRoutes);
 
 // Root route
 app.get("/", (req, res) => {
   res.send("Rencomm Smart Rental API is running...");
+});
+
+app.get("/health", async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({ success: true, database: "connected" });
+  } catch (error) {
+    console.error("Health check failed:", error);
+    res.status(503).json({
+      success: false,
+      database: "unavailable",
+    });
+  }
 });
 
 // Error Handling Middleware
@@ -80,18 +94,38 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
+let server;
 
-const server = app.listen(PORT, () => {
-  console.log(
-    `✅ Server running in ${process.env.NODE_ENV} mode on port ${PORT}`,
-  );
+const startServer = async () => {
+  await connectDB();
+  startRepairTimeoutJob();
+  startLeaseExpirationJob();
+
+  server = app.listen(PORT, () => {
+    console.log(
+      `✅ Server running in ${process.env.NODE_ENV} mode on port ${PORT}`,
+    );
+  });
+};
+
+void startServer().catch((error) => {
+  console.error("❌ Backend startup aborted because PostgreSQL is unavailable.");
+  process.exit(1);
 });
 
 // Graceful shutdown
 process.on("SIGTERM", () => {
-  server.close(() => process.exit(0));
+  if (server) {
+    server.close(() => process.exit(0));
+  } else {
+    process.exit(0);
+  }
 });
 process.on("SIGINT", () => {
-  server.close(() => process.exit(0));
+  if (server) {
+    server.close(() => process.exit(0));
+  } else {
+    process.exit(0);
+  }
 });
 

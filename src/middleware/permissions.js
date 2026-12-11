@@ -1,3 +1,19 @@
+const permissionAliases = {
+  view_roles: ["manage_roles"],
+  add_roles: ["manage_roles"],
+  edit_roles: ["manage_roles"],
+  delete_roles: ["manage_roles"],
+  view_departments: ["manage_departments"],
+  view_expenses: ["manage_expenses"],
+  view_enquiries: ["manage_enquiries"],
+};
+
+const userHasPermission = (userPermissions, permission) =>
+  userPermissions.includes(permission) ||
+  (permissionAliases[permission] || []).some((alias) =>
+    userPermissions.includes(alias),
+  );
+
 // Check if user has specific permission
 export const checkPermission = (...permissions) => {
   return (req, res, next) => {
@@ -18,18 +34,16 @@ export const checkPermission = (...permissions) => {
       return next();
     }
 
-    // Tenant / customer read permissions
+    // Tenant and customer permissions for their own enquiries and service requests
     if (req.user.role === 'tenant' || req.user.role === 'customer') {
-      const allowedTenantPermissions = ['view_properties', 'view_departments', 'view_enquiries'];
+      const allowedTenantPermissions = [
+        'view_properties',
+        'view_departments',
+        'view_enquiries',
+        'view_repairs',
+        'create_repairs',
+      ];
       if (permissions.some(p => allowedTenantPermissions.includes(p))) {
-        return next();
-      }
-    }
-
-    // Staff role repair management & property access
-    if (req.user.role === 'staff') {
-      const allowedStaffPermissions = ['view_repairs', 'edit_repairs', 'view_properties', 'view_departments'];
-      if (permissions.some(p => allowedStaffPermissions.includes(p))) {
         return next();
       }
     }
@@ -43,8 +57,8 @@ export const checkPermission = (...permissions) => {
     }
 
     // Check if user has at least one of the required permissions
-    const hasPermission = permissions.some(permission => 
-      req.user.permissions.includes(permission)
+    const hasPermission = permissions.some((permission) =>
+      userHasPermission(req.user.permissions, permission),
     );
 
     if (!hasPermission) {
@@ -56,6 +70,22 @@ export const checkPermission = (...permissions) => {
 
     next();
   };
+};
+
+export const checkEnquirySubmissionPermission = (req, res, next) => {
+  if (req.user?.role === "tenant" || req.user?.role === "customer") {
+    return next();
+  }
+
+  return checkPermission("manage_enquiries")(req, res, next);
+};
+
+export const checkEnquiryDeletionPermission = (req, res, next) => {
+  if (req.user?.role === "tenant" || req.user?.role === "customer") {
+    return next();
+  }
+
+  return checkPermission("manage_enquiries")(req, res, next);
 };
 
 // Check if user has all specified permissions
@@ -95,8 +125,8 @@ export const checkAllPermissions = (...permissions) => {
     }
 
     // Check if user has all required permissions
-    const hasAllPermissions = permissions.every(permission => 
-      req.user.permissions.includes(permission)
+    const hasAllPermissions = permissions.every((permission) =>
+      userHasPermission(req.user.permissions, permission),
     );
 
     if (!hasAllPermissions) {
@@ -108,4 +138,9 @@ export const checkAllPermissions = (...permissions) => {
 
     next();
   };
+};
+
+export const checkStaffPermission = (...permissions) => (req, res, next) => {
+  if (req.user?.role !== "staff") return next();
+  return checkPermission(...permissions)(req, res, next);
 };

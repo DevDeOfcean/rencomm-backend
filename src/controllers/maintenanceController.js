@@ -3,6 +3,8 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { prisma } from "../config/database.js";
 import { getPresignedFileUrls } from "../config/s3.js";
+import { parseStaffDepartments } from "../utils/staffDepartments.js";
+import { getEffectivePermissions } from "../utils/userPermissions.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,6 +33,69 @@ const saveBase64Image = (imgStr, idx) => {
   return imgStr;
 };
 
+const findLeastLoadedDepartmentStaff = async (property, department) => {
+  const organizationIds = [
+    ...new Set([property?.ownerId, property?.createdById].filter(Boolean)),
+  ];
+  if (organizationIds.length === 0) return null;
+
+  const normalizedDepartment = department.trim().toLowerCase();
+  const staff = await prisma.user.findMany({
+    where: {
+      role: "staff",
+      isActive: true,
+      deletedAt: null,
+      OR: [
+        { ownerId: { in: organizationIds } },
+        { createdById: { in: organizationIds } },
+      ],
+    },
+    select: {
+      id: true,
+      name: true,
+      department: true,
+      permissions: true,
+      appRole: { select: { permissions: true } },
+    },
+  });
+
+  const eligibleStaff = staff.filter(
+    (member) =>
+      parseStaffDepartments(member.department).some(
+        (assignedDepartment) =>
+          assignedDepartment.toLowerCase() === normalizedDepartment,
+      ) &&
+      ["view_repairs", "edit_repairs"].every((permission) =>
+        getEffectivePermissions(member).includes(permission),
+      ),
+  );
+  if (eligibleStaff.length === 0) return null;
+
+  const staffIds = eligibleStaff.map((member) => member.id);
+  const openAssignments = await prisma.repairRequest.groupBy({
+    by: ["staffId"],
+    where: {
+      staffId: { in: staffIds },
+      status: { in: ["Pending", "Reopened", "Timed Out", "In Progress"] },
+      deletedAt: null,
+    },
+    _count: { _all: true },
+  });
+  const workloadByStaffId = new Map(
+    openAssignments.map(({ staffId, _count }) => [staffId, _count._all]),
+  );
+
+  eligibleStaff.sort(
+    (first, second) =>
+      (workloadByStaffId.get(first.id) || 0) -
+        (workloadByStaffId.get(second.id) || 0) ||
+      first.name.localeCompare(second.name) ||
+      first.id.localeCompare(second.id),
+  );
+
+  return eligibleStaff[0];
+};
+
 // @desc    Create a new repair request
 // @route   POST /api/maintenance
 // @access  Private (Tenant, Customer, Staff, Admin)
@@ -48,16 +113,28 @@ export const createRepairRequest = async (req, res) => {
     } = req.body;
 
     // Validate department & category
-    if (!department || !category) {
+    if (
+      typeof department !== "string" ||
+      !department.trim() ||
+      typeof category !== "string" ||
+      !category.trim()
+    ) {
       return res.status(400).json({
         success: false,
         message: "Department and category (issue summary) are required",
       });
     }
+    department = department.trim();
+    category = category.trim();
 
     const isTenant = req.user && req.user.role === "tenant";
-    let tenantId = isTenant ? req.user.id : (bodyTenantId || null);
-    let customerId = isTenant ? null : (bodyTenantId ? null : req.user.id);
+    const linkedTenantId = req.linkedTenantId || null;
+    let tenantId = isTenant
+      ? req.user.id
+      : linkedTenantId || (bodyTenantId || null);
+    let customerId = isTenant || linkedTenantId
+      ? null
+      : (bodyTenantId ? null : req.user.id);
 
     // Check if roomId is an actual valid Room ID in the database
     let validRoomId = null;
@@ -128,6 +205,30 @@ export const createRepairRequest = async (req, res) => {
     const ticket = `TKT-${(count + 1).toString().padStart(4, "0")}${randomSuffix}`;
 
     const now = new Date().toISOString();
+    const property = await prisma.property.findUnique({
+      where: { id: propertyId },
+      select: { id: true, name: true, createdById: true, ownerId: true },
+    });
+    const assignedStaff = await findLeastLoadedDepartmentStaff(
+      property,
+      department,
+    );
+
+    let submittedImages = [];
+    if (Array.isArray(images)) {
+      submittedImages = images;
+    } else if (typeof images === "string") {
+      try {
+        const parsedImages = JSON.parse(images);
+        submittedImages = Array.isArray(parsedImages) ? parsedImages : [images];
+      } catch {
+        submittedImages = [images];
+      }
+    }
+    const uploadedImages = (req.files || []).map((file) => {
+      if (file.location) return file.location;
+      return `/uploads/general/${file.filename}`;
+    });
 
     const repairRequest = await prisma.repairRequest.create({
       data: {
@@ -139,15 +240,17 @@ export const createRepairRequest = async (req, res) => {
         description: finalDescription,
         propertyId,
         roomId: validRoomId,
+        staffId: assignedStaff?.id ?? null,
         tenantId,
         customerId,
-        images: Array.isArray(images) ? images : [],
+        images: [...submittedImages, ...uploadedImages],
         createdAt: now,
         updatedAt: now,
       },
       include: {
         property: { select: { id: true, name: true, address: true } },
         room: { select: { id: true, number: true, type: true } },
+        staff: { select: { id: true, name: true, phone: true, employeeId: true } },
         tenant: { select: { id: true, name: true, phone: true } },
         customer: { select: { id: true, name: true, phone: true } },
       },
@@ -168,30 +271,46 @@ export const createRepairRequest = async (req, res) => {
       });
 
       // Also notify the property admin/owner
-      const prop = await prisma.property.findUnique({
-        where: { id: propertyId },
-        select: { createdById: true, ownerId: true, name: true },
-      });
-      const adminUserId = prop?.ownerId || prop?.createdById;
+      const adminUserId = property?.ownerId || property?.createdById;
       if (adminUserId) {
         await prisma.notification.create({
           data: {
             userId: adminUserId,
             title: "New Repair Request",
-            message: `Tenant ${repairRequest.tenant?.name || "Customer"} submitted a repair request (${ticket}) for "${category}" at ${prop?.name || "your property"}.`,
+            message: `Tenant ${repairRequest.tenant?.name || "Customer"} submitted a repair request (${ticket}) for "${category}" at ${property?.name || "your property"}${assignedStaff ? `. Automatically assigned to ${assignedStaff.name}.` : `. No active staff member is available in ${department}; assign this ticket manually.`}`,
             type: "maintenance",
             createdAt: now,
             updatedAt: now,
           },
         });
       }
+
     } catch (notifErr) {
       console.error("Error creating repair request notification:", notifErr);
     }
 
+    if (assignedStaff) {
+      try {
+        await prisma.notification.create({
+          data: {
+            userId: assignedStaff.id,
+            title: "Service Ticket Assigned",
+            message: `Ticket (${ticket}) for "${category}" at ${property?.name || "your property"} has been assigned to you.`,
+            type: "repair",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+      } catch (notifErr) {
+        console.error("Error notifying auto-assigned repair staff:", notifErr);
+      }
+    }
+
     res.status(201).json({
       success: true,
-      message: "Repair request created successfully",
+      message: assignedStaff
+        ? `Repair request created and assigned to ${assignedStaff.name}.`
+        : "Repair request created; no eligible active staff member is available in this department, so manual assignment is required.",
       repairRequest,
     });
   } catch (error) {
@@ -217,13 +336,18 @@ export const getRepairRequests = async (req, res) => {
     if (propertyId) where.propertyId = propertyId;
     if (staffId) where.staffId = staffId;
 
-    // 1. If caller is a TENANT: strictly isolate to their own repair requests
+    // 1. Tenants and customers can only see their own repair requests.
     if (req.user && req.user.role === "tenant") {
       const orConditions = [{ tenantId: req.user.id }];
       if (req.user.phone) {
         orConditions.push({ tenant: { phone: req.user.phone } });
       }
       where.OR = orConditions;
+    } else if (req.user && req.user.role === "customer") {
+      where.OR = [
+        { customerId: req.user.id },
+        ...(req.linkedTenantId ? [{ tenantId: req.linkedTenantId }] : []),
+      ];
     }
     // 2. If caller is STAFF: strictly isolate to tickets assigned to this staff member
     else if (req.user && req.user.role === "staff") {
@@ -263,7 +387,7 @@ export const getRepairRequests = async (req, res) => {
     });
 
     // Populate customerName & phone for admin/client apps seamlessly
-    const formattedRepairs = repairs.map((r) => {
+    const formattedRepairs = await Promise.all(repairs.map(async (r) => {
       let custName = r.tenant?.name || null;
       let custPhone = r.tenant?.phone || null;
 
@@ -278,15 +402,20 @@ export const getRepairRequests = async (req, res) => {
         }
       }
 
+      const signedImages = await getPresignedFileUrls(r.images || []);
+      const signedCompletionImages = await getPresignedFileUrls(r.completionImages || []);
+
       return {
         ...r,
+        images: signedImages,
+        completionImages: signedCompletionImages,
         customerName: custName,
         customerPhone: custPhone,
         propertyName: r.property?.name,
         roomNumber: r.room?.number,
         staffName: r.staff?.name,
       };
-    });
+    }));
 
     res.status(200).json({
       success: true,
@@ -311,7 +440,14 @@ export const updateRepairStatus = async (req, res) => {
     const { status, completionImages, completionNotes } = req.body;
     const { id } = req.params;
 
-    const validStatuses = ["Pending", "In Progress", "Resolved", "Rejected", "Cancelled"];
+    const validStatuses = [
+      "Pending",
+      "Reopened",
+      "In Progress",
+      "Resolved",
+      "Rejected",
+      "Cancelled",
+    ];
     if (!validStatuses.includes(status)) {
       return res.status(400).json({
         success: false,
@@ -334,8 +470,14 @@ export const updateRepairStatus = async (req, res) => {
     }
 
     // If caller is tenant, they can only cancel their own request
-    if (req.user && req.user.role === "tenant") {
-      if (existing.tenantId !== req.user.id) {
+    if (
+      req.user &&
+      (req.user.role === "tenant" || req.linkedTenantId)
+    ) {
+      const ownerTenantId = req.user.role === "tenant"
+        ? req.user.id
+        : req.linkedTenantId;
+      if (existing.tenantId !== ownerTenantId) {
         return res.status(403).json({
           success: false,
           message: "You can only manage your own repair requests",
@@ -349,10 +491,49 @@ export const updateRepairStatus = async (req, res) => {
       }
     }
 
+    const existingStatus = existing.status?.toLowerCase();
+    const isReopening =
+      ["resolved", "rejected"].includes(existingStatus) && status === "Reopened";
+
+    if (
+      status === "Reopened" &&
+      !["resolved", "rejected"].includes(existingStatus)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Only resolved or rejected requests can be reopened.",
+      });
+    }
+
+    if (existingStatus === "rejected" && status === "Pending") {
+      return res.status(400).json({
+        success: false,
+        message: "Use Reopened to reopen a rejected repair request.",
+      });
+    }
+
+    if (
+      existingStatus === "resolved" &&
+      status !== "Resolved" &&
+      !isReopening
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Resolved repair requests can only be reopened to Reopened.",
+      });
+    }
+
     const updateData = {
       status,
       updatedAt: new Date().toISOString(),
     };
+
+    if (isReopening) {
+      updateData.staffId = null;
+      updateData.resolvedAt = null;
+      updateData.completionImages = [];
+      updateData.completionNotes = null;
+    }
 
     if (status === "Resolved") {
       updateData.resolvedAt = new Date().toISOString();
@@ -372,12 +553,12 @@ export const updateRepairStatus = async (req, res) => {
       }
     }
 
-    if (finalCompletionImages.length > 0) {
+    if (finalCompletionImages.length > 0 && !isReopening) {
       finalCompletionImages = finalCompletionImages.map((img, idx) => saveBase64Image(img, idx));
       updateData.completionImages = finalCompletionImages;
     }
 
-    if (completionNotes !== undefined) {
+    if (completionNotes !== undefined && !isReopening) {
       updateData.completionNotes = completionNotes;
     }
 
@@ -488,8 +669,20 @@ export const assignStaff = async (req, res) => {
       });
     }
 
-    // Automatically advance from Pending to In Progress upon assignment
-    const nextStatus = existing.status === "Pending" ? "In Progress" : existing.status;
+    if (existing.status?.toLowerCase() === "resolved") {
+      return res.status(400).json({
+        success: false,
+        message: "Reopen the repair request before assigning staff.",
+      });
+    }
+
+    // Assigning a timed-out request starts work while preserving its escalated priority.
+    const nextStatus =
+      existing.status === "Pending" ||
+      existing.status === "Reopened" ||
+      existing.status === "Timed Out"
+        ? "In Progress"
+        : existing.status;
 
     const repairRequest = await prisma.repairRequest.update({
       where: { id },

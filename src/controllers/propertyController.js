@@ -1,6 +1,8 @@
 import { prisma } from "../config/database.js";
 import { PropertyTypes } from "../constants/types.js";
-import { getPresignedFileUrls } from "../config/s3.js";
+import { extractS3Key, getPresignedFileUrls } from "../config/s3.js";
+import { getAccessScopeIds } from "../utils/userPermissions.js";
+import { parseAmenityIcons } from "../utils/amenityIcons.js";
 
 const formatTenantWithLease = (tenant) => {
   if (!tenant) return tenant;
@@ -56,7 +58,15 @@ export const getProperties = async (req, res) => {
       }
     } else if (req.user.role !== "superadmin" && req.user.role !== "super_admin") {
       // Admins only see their own properties
-      where.createdById = req.user.id;
+      if (req.user.role === "staff") {
+        const accessScopeIds = getAccessScopeIds(req.user);
+        where.OR = [
+          { createdById: { in: accessScopeIds } },
+          { ownerId: { in: accessScopeIds } },
+        ];
+      } else {
+        where.createdById = req.user.id;
+      }
     } else if (createdById) {
       // Superadmin can filter by createdById
       where.createdById = createdById;
@@ -307,6 +317,19 @@ export const getPropertyById = async (req, res) => {
       });
     }
 
+    if (req.user?.role === "staff") {
+      const accessScopeIds = getAccessScopeIds(req.user);
+      if (
+        !accessScopeIds.includes(property.createdById) &&
+        !accessScopeIds.includes(property.ownerId)
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "You cannot access properties from another organization.",
+        });
+      }
+    }
+
     const formattedProperty = formatPropertyRoomTenants(property);
     const signedImages = await getPresignedFileUrls(formattedProperty.images || []);
 
@@ -332,7 +355,25 @@ export const getPropertyById = async (req, res) => {
 // @access  Private (manage_properties)
 export const createProperty = async (req, res) => {
   try {
-    let { name, type, address, managerName, managerPhone, managerEmail, floors, rooms, status, amenities } = req.body;
+    let {
+      name,
+      type,
+      address,
+      lat,
+      long,
+      country,
+      state,
+      city,
+      pincode,
+      managerName,
+      managerPhone,
+      managerEmail,
+      floors,
+      rooms,
+      status,
+      amenities,
+      amenityIcons,
+    } = req.body;
 
     // Parse JSON strings if sent via FormData
     if (typeof floors === "string") {
@@ -343,6 +384,17 @@ export const createProperty = async (req, res) => {
     }
     if (typeof amenities === "string") {
       try { amenities = JSON.parse(amenities); } catch (e) { amenities = amenities.split(",").map(s => s.trim()).filter(Boolean); }
+    }
+    try {
+      amenityIcons = parseAmenityIcons(amenityIcons);
+    } catch {
+      amenityIcons = null;
+    }
+    if (amenityIcons === null) {
+      return res.status(400).json({
+        success: false,
+        message: "Amenity icon selections are invalid",
+      });
     }
 
     let imagePaths = [];
@@ -386,12 +438,23 @@ export const createProperty = async (req, res) => {
           name,
           type,
           address,
+          lat: lat || null,
+          long: long || null,
+          country: country || null,
+          state: state || null,
+          city: city || null,
+          pincode: pincode || null,
           managerName: managerName || req.user.name,
           managerPhone: managerPhone || req.user.phone,
           managerEmail: managerEmail || req.user.email,
           images: imagePaths,
           amenities: Array.isArray(amenities) ? amenities : [],
+          amenityIcons: amenityIcons || {},
           createdById: req.user.id,
+          ownerId:
+            req.user.role === "staff"
+              ? req.user.ownerId || req.user.createdById
+              : undefined,
           updatedById: req.user.id,
           createdAt: now,
           updatedAt: now,
@@ -538,11 +601,33 @@ export const addFloor = async (req, res) => {
 // @access  Private
 export const addRoom = async (req, res) => {
   try {
-    let { number, floorId, floorName, type, defaultRent, defaultDeposit, rent, deposit, amenities } = req.body;
+    let {
+      number,
+      floorId,
+      floorName,
+      type,
+      defaultRent,
+      defaultDeposit,
+      rent,
+      deposit,
+      amenities,
+      amenityIcons,
+    } = req.body;
     const propertyId = req.params.id;
 
     if (typeof amenities === "string") {
       try { amenities = JSON.parse(amenities); } catch (e) { amenities = amenities.split(",").map(s => s.trim()).filter(Boolean); }
+    }
+    try {
+      amenityIcons = parseAmenityIcons(amenityIcons);
+    } catch {
+      amenityIcons = null;
+    }
+    if (amenityIcons === null) {
+      return res.status(400).json({
+        success: false,
+        message: "Amenity icon selections are invalid",
+      });
     }
 
     const property = await prisma.property.findUnique({
@@ -570,6 +655,7 @@ export const addRoom = async (req, res) => {
         floorName,
         type,
         amenities: Array.isArray(amenities) ? amenities : [],
+        amenityIcons: amenityIcons || {},
         defaultRent:
           defaultRent != null
             ? parseFloat(defaultRent)
@@ -609,10 +695,32 @@ export const addRoom = async (req, res) => {
 // @access  Private
 export const updateRoom = async (req, res) => {
   try {
-    let { number, floorName, type, status, defaultRent, defaultDeposit, rent, deposit, amenities } = req.body;
+    let {
+      number,
+      floorName,
+      type,
+      status,
+      defaultRent,
+      defaultDeposit,
+      rent,
+      deposit,
+      amenities,
+      amenityIcons,
+    } = req.body;
 
     if (typeof amenities === "string") {
       try { amenities = JSON.parse(amenities); } catch (e) { amenities = amenities.split(",").map(s => s.trim()).filter(Boolean); }
+    }
+    try {
+      amenityIcons = parseAmenityIcons(amenityIcons);
+    } catch {
+      amenityIcons = null;
+    }
+    if (amenityIcons === null) {
+      return res.status(400).json({
+        success: false,
+        message: "Amenity icon selections are invalid",
+      });
     }
 
     const rentVal = defaultRent !== undefined ? defaultRent : rent;
@@ -626,6 +734,7 @@ export const updateRoom = async (req, res) => {
         type,
         status,
         ...(Array.isArray(amenities) && { amenities }),
+        ...(amenityIcons !== undefined && { amenityIcons }),
         ...(rentVal !== undefined && {
           defaultRent: rentVal != null ? parseFloat(rentVal) : null,
         }),
@@ -883,11 +992,60 @@ export const deleteProperty = async (req, res) => {
 // @access  Private
 export const updateProperty = async (req, res) => {
   try {
-    let { name, address, managerName, managerPhone, managerEmail, floors, rooms, status, amenities } = req.body;
+    let {
+      name,
+      address,
+      lat,
+      long,
+      country,
+      state,
+      city,
+      pincode,
+      managerName,
+      managerPhone,
+      managerEmail,
+      floors,
+      rooms,
+      status,
+      amenities,
+      amenityIcons,
+      existingMedia,
+    } = req.body;
     const propertyId = req.params.id;
 
     if (typeof amenities === "string") {
       try { amenities = JSON.parse(amenities); } catch (e) { amenities = amenities.split(",").map(s => s.trim()).filter(Boolean); }
+    }
+    try {
+      amenityIcons = parseAmenityIcons(amenityIcons);
+    } catch {
+      amenityIcons = null;
+    }
+    if (amenityIcons === null) {
+      return res.status(400).json({
+        success: false,
+        message: "Amenity icon selections are invalid",
+      });
+    }
+    if (typeof floors === "string") {
+      try {
+        floors = JSON.parse(floors);
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Property floor data is invalid",
+        });
+      }
+    }
+    if (typeof rooms === "string") {
+      try {
+        rooms = JSON.parse(rooms);
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Property room data is invalid",
+        });
+      }
     }
 
     // Validation (re-validate structure)
@@ -928,6 +1086,74 @@ export const updateProperty = async (req, res) => {
         success: false,
         message: "Property not found",
       });
+    }
+
+    if (typeof existingMedia === "string") {
+      try {
+        existingMedia = JSON.parse(existingMedia);
+      } catch {
+        return res.status(400).json({
+          success: false,
+          message: "Property media list is invalid",
+        });
+      }
+    }
+
+    if (existingMedia !== undefined && !Array.isArray(existingMedia)) {
+      return res.status(400).json({
+        success: false,
+        message: "Property media must be a list",
+      });
+    }
+
+    let mediaToSave;
+    const storedMedia = Array.isArray(existingProperty.images)
+      ? existingProperty.images
+      : [];
+    if (existingMedia !== undefined || req.files?.length) {
+      const storedMediaByKey = new Map();
+      for (const mediaUrl of storedMedia) {
+        const key = extractS3Key(mediaUrl);
+        if (key) storedMediaByKey.set(key, mediaUrl);
+      }
+
+      const requestedMedia = existingMedia ?? storedMedia;
+      const retainedMedia = [];
+      const retainedKeys = new Set();
+      for (const mediaUrl of requestedMedia) {
+        if (typeof mediaUrl !== "string") {
+          return res.status(400).json({
+            success: false,
+            message: "Property media entries must be URLs",
+          });
+        }
+        const key = extractS3Key(mediaUrl);
+        const storedUrl = key ? storedMediaByKey.get(key) : null;
+        if (!storedUrl) {
+          return res.status(400).json({
+            success: false,
+            message: "One or more selected media files do not belong to this property",
+          });
+        }
+        if (!retainedKeys.has(key)) {
+          retainedMedia.push(storedUrl);
+          retainedKeys.add(key);
+        }
+      }
+
+      const uploadedMedia = (req.files || []).map((file) => {
+        if (file.location) return file.location;
+        const folder = req.baseUrl.includes("tenants") ? "tenants" : "general";
+        return `/uploads/${folder}/${file.filename}`;
+      });
+      mediaToSave = [...retainedMedia, ...uploadedMedia];
+
+      if (mediaToSave.length > 5) {
+        return res.status(400).json({
+          success: false,
+          message: "A property can have up to 5 media files",
+        });
+      }
     }
 
     // Check if attempting to inactivate property with active tenants
@@ -1023,10 +1249,18 @@ export const updateProperty = async (req, res) => {
         data: {
           name,
           address,
+          ...(lat !== undefined && { lat: lat || null }),
+          ...(long !== undefined && { long: long || null }),
+          ...(country !== undefined && { country: country || null }),
+          ...(state !== undefined && { state: state || null }),
+          ...(city !== undefined && { city: city || null }),
+          ...(pincode !== undefined && { pincode: pincode || null }),
           managerName,
           managerPhone,
           managerEmail,
+          ...(mediaToSave !== undefined && { images: mediaToSave }),
           ...(Array.isArray(amenities) && { amenities }),
+          ...(amenityIcons !== undefined && { amenityIcons }),
           updatedById: req.user.id,
           updatedAt: now,
         },

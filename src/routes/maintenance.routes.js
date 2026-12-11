@@ -8,27 +8,20 @@ import {
 } from "../controllers/maintenanceController.js";
 import { protect } from "../middleware/auth.js";
 import { checkPermission } from "../middleware/permissions.js";
+import { allowTenantOrLinkedCustomerOrPermission } from "../middleware/linkedTenantAccess.js";
 
 const router = express.Router();
 
-// Helper: Allow tenant automatically OR enforce staff/admin permission
-const allowTenantOrPermission = (permission) => (req, res, next) => {
-  if (req.user && req.user.role === "tenant") {
-    return next();
-  }
-  return checkPermission(permission)(req, res, next);
-};
-
-import upload from "../middleware/upload.js";
+import { repairMediaUpload } from "../middleware/upload.js";
 
 router
   .route("/")
-  .post(protect, allowTenantOrPermission("create_repairs"), createRepairRequest)
-  .get(protect, allowTenantOrPermission("view_repairs"), getRepairRequests);
+  .post(protect, allowTenantOrLinkedCustomerOrPermission("create_repairs"), repairMediaUpload("images"), createRepairRequest)
+  .get(protect, allowTenantOrLinkedCustomerOrPermission("view_repairs"), getRepairRequests);
 
 router
   .route("/:id/status")
-  .put(protect, allowTenantOrPermission("edit_repairs"), upload.array("completionImages", 5), updateRepairStatus);
+  .put(protect, allowTenantOrLinkedCustomerOrPermission("edit_repairs"), repairMediaUpload("completionImages"), updateRepairStatus);
 
 // STRICT: Only Property Admin / Staff with assign_repairs permission can assign staff
 router
@@ -37,6 +30,6 @@ router
 
 router
   .route("/:id")
-  .delete(protect, deleteRepairRequest);
+  .delete(protect, checkPermission("delete_repairs"), deleteRepairRequest);
 
 export default router;

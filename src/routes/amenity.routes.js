@@ -6,13 +6,13 @@ import {
   deleteGlobalAmenity,
 } from "../controllers/amenityController.js";
 import { protect, authorize } from "../middleware/auth.js";
-import { checkPermission } from "../middleware/permissions.js";
+import { checkPermission, checkStaffPermission } from "../middleware/permissions.js";
 
 const router = express.Router();
 
 router
   .route("/")
-  .get(protect, getAmenities)
+  .get(protect, checkStaffPermission("view_amenities"), getAmenities)
   .post(protect, checkPermission("add_amenities"), createAmenity);
 
 router

@@ -13,12 +13,14 @@ model User {
   email                  String          @unique
   password               String
   phone                  String?
+  companyName            String?
   role                   Role            @default(staff)
   employeeId             String?         @unique
   department             String?
   joinDate               String
   permissions            String[]
   isActive               Boolean         @default(true)
+  subscriptionRequired   Boolean         @default(false)
   createdAt              String
   updatedAt              String
   deletedAt              String?
@@ -37,6 +39,7 @@ model User {
   createdProperties      Property[]      @relation("PropertyCreator")
   updatedProperties      Property[]      @relation("PropertyUpdater")
   reportedRepairs        RepairRequest[] @relation("CustomerRepairs")
+  customerEnquiries      Enquiry[]       @relation("CustomerEnquiries")
   assignedRepairs        RepairRequest[] @relation("StaffRepairs")
   createdRooms           Room[]          @relation("RoomCreator")
   updatedRooms           Room[]          @relation("RoomUpdater")
@@ -74,6 +77,12 @@ model Property {
   name         String
   type         PropertyType
   address      String?
+  lat          String?
+  long         String?
+  country      String?
+  state        String?
+  city         String?
+  pincode      String?
   managerName  String?
   managerPhone String?
   managerEmail String?
@@ -86,6 +95,7 @@ model Property {
   ownerId      String?
   images       String[]
   amenities    String[]        @default([])
+  amenityIcons Json?
   expenses     Expense[]
   floors       Floor[]
   leases       Lease[]
@@ -123,6 +133,7 @@ model Room {
   propertyId     String
   floorId        String?
   amenities      String[]        @default([])
+  amenityIcons   Json?
   createdAt      String
   updatedAt      String
   deletedAt      String?
@@ -180,7 +191,7 @@ model Tenant {
 }
 
 model FamilyMember {
-  id          String   @id @default(uuid())
+  id          String  @id @default(uuid())
   tenantId    String
   name        String
   relation    String
@@ -188,7 +199,7 @@ model FamilyMember {
   documentUrl String?
   createdAt   String
   updatedAt   String
-  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenant      Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@map("family_members")
 }
@@ -274,34 +285,34 @@ model TenantPayment {
 }
 
 model Notification {
-  id        String   @id @default(uuid())
+  id        String  @id @default(uuid())
   title     String
   message   String
-  type      String   @default("general")
-  isRead    Boolean  @default(false)
+  type      String  @default("general")
+  isRead    Boolean @default(false)
   userId    String?
   tenantId  String?
   createdAt String
   updatedAt String
-  user      User?    @relation("UserNotifications", fields: [userId], references: [id])
-  tenant    Tenant?  @relation("TenantNotifications", fields: [tenantId], references: [id], onDelete: Cascade)
+  user      User?   @relation("UserNotifications", fields: [userId], references: [id])
+  tenant    Tenant? @relation("TenantNotifications", fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@map("notifications")
 }
 
 model RepairRequest {
-  id          String   @id @default(uuid())
-  ticket      String   @unique
-  description String?
-  department  String
-  category    String
-  priority    String   @default("Medium")
-  status      String    @default("Pending")
-  customerId  String?
-  tenantId    String?
-  propertyId  String
-  roomId      String?
-  staffId     String?
+  id               String   @id @default(uuid())
+  ticket           String   @unique
+  description      String?
+  department       String
+  category         String
+  priority         String   @default("Medium")
+  status           String   @default("Pending")
+  customerId       String?
+  tenantId         String?
+  propertyId       String
+  roomId           String?
+  staffId          String?
   images           String[]
   completionImages String[]
   completionNotes  String?
@@ -309,12 +320,13 @@ model RepairRequest {
   createdAt        String
   updatedAt        String
   deletedAt        String?
-  customer         User?     @relation("CustomerRepairs", fields: [customerId], references: [id])
-  tenant           Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  property         Property  @relation(fields: [propertyId], references: [id])
-  room             Room?     @relation(fields: [roomId], references: [id])
-  staff            User?     @relation("StaffRepairs", fields: [staffId], references: [id])
+  customer         User?    @relation("CustomerRepairs", fields: [customerId], references: [id])
+  tenant           Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  property         Property @relation(fields: [propertyId], references: [id])
+  room             Room?    @relation(fields: [roomId], references: [id])
+  staff            User?    @relation("StaffRepairs", fields: [staffId], references: [id])
 
+  @@index([status, deletedAt, createdAt])
   @@map("repair_requests")
 }
 
@@ -348,15 +360,22 @@ model Amenity {
 }
 
 model AppSubscription {
-  id        String @id @default(uuid())
-  userId    String
-  planName  String
-  amount    Float
-  status    String
-  startDate String
-  endDate   String
-  createdAt String
-  updatedAt String
+  id             String            @id @default(uuid())
+  userId         String
+  planId         String?
+  planName       String
+  originalAmount Float             @default(0)
+  discountAmount Float             @default(0)
+  amount         Float
+  promoCodeId    String?
+  promoCode      String?
+  status         String
+  startDate      String
+  endDate        String
+  createdAt      String
+  updatedAt      String
+  plan           SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
+  promo          PromoCode?        @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
 
   @@map("app_subscriptions")
 }
@@ -374,20 +393,43 @@ model SubscriptionPayment {
 }
 
 model SubscriptionPlan {
-  id            String   @id @default(uuid())
-  name          String
-  price         Float
-  currency      String   @default("QR")
-  billingPeriod String   @default("Monthly")
-  properties    Int      @default(0)
-  staff         Int      @default(0)
-  features      String[] @default([])
-  status        String   @default("Active")
-  isPopular     Boolean  @default(false)
-  createdAt     String
-  updatedAt     String
+  id              String            @id @default(uuid())
+  name            String
+  price           Float
+  discountPercent Float             @default(0)
+  currency        String            @default("QR")
+  billingPeriod   String            @default("Monthly")
+  properties      Int               @default(0)
+  staff           Int               @default(0)
+  features        String[]          @default([])
+  status          String            @default("Active")
+  isPopular       Boolean           @default(false)
+  createdAt       String
+  updatedAt       String
+  subscriptions   AppSubscription[]
+  promoCodes      PromoCode[]
 
   @@map("subscription_plans")
+}
+
+model PromoCode {
+  id              String            @id @default(uuid())
+  code            String            @unique
+  campaignName    String
+  description     String?
+  discountPercent Float
+  planId          String?
+  startsAt        String?
+  endsAt          String?
+  maxRedemptions  Int?
+  redemptionCount Int               @default(0)
+  status          String            @default("Active")
+  createdAt       String
+  updatedAt       String
+  plan            SubscriptionPlan? @relation(fields: [planId], references: [id], onDelete: SetNull)
+  subscriptions   AppSubscription[]
+
+  @@map("promo_codes")
 }
 
 enum Role {
@@ -412,25 +454,27 @@ enum PaymentMethod {
 }
 
 model Enquiry {
-  id          String    @id @default(uuid())
-  date        String
-  name        String
-  phone       String
-  type        String
-  details     String?
-  status      String    @default("Pending")
-  propertyId  String?
-  property    Property? @relation(fields: [propertyId], references: [id])
-  tenantId    String?
-  tenant      Tenant?   @relation(fields: [tenantId], references: [id], onDelete: SetNull)
-  createdAt   String
-  updatedAt   String
+  id         String    @id @default(uuid())
+  date       String
+  name       String
+  phone      String
+  type       String
+  details    String?
+  status     String    @default("Pending")
+  propertyId String?
+  property   Property? @relation(fields: [propertyId], references: [id])
+  tenantId   String?
+  tenant     Tenant?   @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  customerId String?
+  customer   User?     @relation("CustomerEnquiries", fields: [customerId], references: [id], onDelete: SetNull)
+  createdAt  String
+  updatedAt  String
 
   @@map("enquiries")
 }
 
 model Department {
-  id          String   @id @default(uuid())
+  id          String  @id @default(uuid())
   name        String
   description String?
   createdAt   String
@@ -439,4 +483,40 @@ model Department {
   ownerId     String?
 
   @@map("departments")
+}
+
+model Advertisement {
+  id           String  @id @default(uuid())
+  title        String
+  description  String?
+  imageUrl     String
+  targetUrl    String?
+  adType       String
+  status       String  @default("Active")
+  displayOrder Int     @default(0)
+  startsAt     String?
+  endsAt       String?
+  createdAt    String
+  updatedAt    String
+
+  @@index([adType, status])
+  @@map("advertisements")
+}
+
+model QatarIdVerificationRequest {
+  id                  String   @id @default(uuid())
+  subjectType         String
+  userId              String?
+  tenantId            String?
+  requestedQatarId    String?
+  requestedQatarIdDoc String[] @default([])
+  status              String   @default("Pending")
+  rejectionReason     String?
+  reviewedById        String?
+  reviewedAt          String?
+  createdAt           String
+  updatedAt           String
+
+  @@index([status, subjectType])
+  @@map("qatar_id_verification_requests")
 }

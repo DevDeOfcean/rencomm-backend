@@ -1,5 +1,29 @@
 import { prisma } from "../config/database.js";
 import bcrypt from "bcryptjs";
+import {
+  calculateSubscriptionPrice,
+  isPromoCodeValidForPlan,
+} from "../utils/subscriptionPricing.js";
+
+const discountedPlan = (plan) => ({
+  ...plan,
+  finalPrice: calculateSubscriptionPrice(plan).amount,
+});
+
+const parseOptionalDate = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
+const parsePaymentDateBound = (value, isEndOfDay = false) => {
+  const raw = String(value || "");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const date = new Date(`${raw}T${isEndOfDay ? "23:59:59.999" : "00:00:00.000"}Z`);
+    if (!Number.isNaN(date.getTime())) return date.toISOString();
+  }
+  return parseOptionalDate(raw) || raw;
+};
 
 // @desc    Get platform-wide dashboard stats for superadmin
 // @route   GET /api/superadmin/dashboard-stats
@@ -39,8 +63,15 @@ export const getDashboardStats = async (req, res) => {
         take: 5,
       }),
       prisma.appSubscription.findMany({
-        select: { id: true, planName: true, amount: true, createdAt: true, userId: true },
-        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          planName: true,
+          amount: true,
+          createdAt: true,
+          startDate: true,
+          userId: true,
+        },
+        orderBy: [{ createdAt: "desc" }, { startDate: "desc" }],
         take: 5,
       }),
     ]);
@@ -122,8 +153,15 @@ export const getPropertyManagers = async (req, res) => {
     }
 
     if (status) {
-      if (status.toLowerCase() === "active") where.isActive = true;
-      if (status.toLowerCase() === "inactive") where.isActive = false;
+      if (status.toLowerCase() === "active") {
+        where.isActive = true;
+        where.subscriptionRequired = false;
+      }
+      if (status.toLowerCase() === "inactive") {
+        where.isActive = false;
+        where.subscriptionRequired = false;
+      }
+      if (status.toLowerCase() === "pending") where.subscriptionRequired = true;
     }
 
     const [total, managers] = await Promise.all([
@@ -136,6 +174,7 @@ export const getPropertyManagers = async (req, res) => {
           email: true,
           phone: true,
           isActive: true,
+          subscriptionRequired: true,
           createdAt: true,
           _count: {
             select: {
@@ -154,7 +193,14 @@ export const getPropertyManagers = async (req, res) => {
     const managerIds = managers.map((m) => m.id);
     const subscriptions = await prisma.appSubscription.findMany({
       where: { userId: { in: managerIds } },
-      orderBy: { createdAt: "desc" },
+      select: {
+        userId: true,
+        planName: true,
+        status: true,
+        createdAt: true,
+        startDate: true,
+      },
+      orderBy: [{ createdAt: "desc" }, { startDate: "desc" }],
     });
 
     const enrichedManagers = managers.map((m) => {
@@ -166,9 +212,13 @@ export const getPropertyManagers = async (req, res) => {
         phone: m.phone || "Not provided",
         propertiesCount: m._count?.createdProperties || 0,
         tenantsCount: m._count?.createdTenants || 0,
-        status: m.isActive ? "Active" : "Inactive",
-        subscriptionPlan: sub ? sub.planName : "Free Plan",
-        subscriptionStatus: sub ? sub.status : "Active",
+        status: m.subscriptionRequired
+          ? "Pending Subscription"
+          : m.isActive
+            ? "Active"
+            : "Inactive",
+        subscriptionPlan: sub ? sub.planName : "No subscription",
+        subscriptionStatus: sub ? sub.status : "Not Subscribed",
         createdAt: m.createdAt,
       };
     });
@@ -189,7 +239,17 @@ export const getPropertyManagers = async (req, res) => {
 // @access  Private (Admin only)
 export const createPropertyManager = async (req, res) => {
   try {
-    const { name, email, phone, password, department = "Operations", planName = "Basic Plan", planAmount = 199 } = req.body;
+    const {
+      name,
+      email,
+      phone,
+      password,
+      department = "Operations",
+      planId,
+      planName = "Basic Plan",
+      planAmount = 199,
+      promoCode,
+    } = req.body;
 
     if (!name || !email || !password) {
       return res.status(400).json({ success: false, message: "Name, email, and password are required" });
@@ -205,45 +265,93 @@ export const createPropertyManager = async (req, res) => {
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
+    const selectedPlan = planId
+      ? await prisma.subscriptionPlan.findUnique({ where: { id: planId } })
+      : await prisma.subscriptionPlan.findFirst({
+          where: { name: planName, status: "Active" },
+          orderBy: { createdAt: "desc" },
+        });
+    if (planId && !selectedPlan) {
+      return res.status(404).json({ success: false, message: "Selected subscription plan was not found." });
+    }
 
-    const manager = await prisma.user.create({
-      data: {
-        name: name.trim(),
-        email: email.trim().toLowerCase(),
-        phone: phone?.trim() || null,
-        password: hashedPassword,
-        department: department.trim(),
-        role: "admin",
-        joinDate: new Date().toISOString(),
-        isActive: true,
-        permissions: ["all"],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        role: true,
-        department: true,
-        isActive: true,
-        createdAt: true,
-      },
-    });
+    let promo = null;
+    if (promoCode?.trim()) {
+      promo = await prisma.promoCode.findUnique({
+        where: { code: promoCode.trim().toUpperCase() },
+      });
+      if (!selectedPlan || !isPromoCodeValidForPlan(promo, selectedPlan.id)) {
+        return res.status(400).json({
+          success: false,
+          message: "This promotion code is invalid, expired, exhausted, or not valid for the selected plan.",
+        });
+      }
+    }
 
-    // Create subscription assignment for the manager
-    await prisma.appSubscription.create({
-      data: {
-        userId: manager.id,
-        planName,
-        amount: parseFloat(planAmount) || 199,
-        status: "Active",
-        startDate: new Date().toISOString(),
-        endDate: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString(),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const subscriptionPrice = selectedPlan
+      ? calculateSubscriptionPrice(selectedPlan, promo)
+      : {
+          originalAmount: Number(planAmount) || 199,
+          discountAmount: 0,
+          amount: Number(planAmount) || 199,
+        };
+    const manager = await prisma.$transaction(async (tx) => {
+      if (promo) {
+        const redemption = await tx.promoCode.updateMany({
+          where: {
+            id: promo.id,
+            status: "Active",
+            redemptionCount: promo.redemptionCount,
+          },
+          data: { redemptionCount: { increment: 1 }, updatedAt: nowIso },
+        });
+        if (redemption.count !== 1) throw new Error("PROMO_CODE_UNAVAILABLE");
+      }
+
+      const createdManager = await tx.user.create({
+        data: {
+          name: name.trim(),
+          email: email.trim().toLowerCase(),
+          phone: phone?.trim() || null,
+          password: hashedPassword,
+          department: department.trim(),
+          role: "admin",
+          joinDate: nowIso,
+          isActive: true,
+          subscriptionRequired: false,
+          permissions: ["all"],
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phone: true,
+          role: true,
+          department: true,
+          isActive: true,
+          createdAt: true,
+        },
+      });
+
+      await tx.appSubscription.create({
+        data: {
+          userId: createdManager.id,
+          ...(selectedPlan ? { planId: selectedPlan.id } : {}),
+          planName: selectedPlan?.name || planName,
+          ...subscriptionPrice,
+          ...(promo ? { promoCodeId: promo.id, promoCode: promo.code } : {}),
+          status: "Active",
+          startDate: nowIso,
+          endDate: new Date(new Date(nowIso).setFullYear(now.getFullYear() + 1)).toISOString(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      });
+      return createdManager;
     });
 
     res.status(201).json({
@@ -254,11 +362,17 @@ export const createPropertyManager = async (req, res) => {
         propertiesCount: 0,
         tenantsCount: 0,
         status: "Active",
-        subscriptionPlan: planName,
+        subscriptionPlan: selectedPlan?.name || planName,
       },
     });
   } catch (error) {
     console.error("Superadmin Create Property Manager Error:", error);
+    if (error.message === "PROMO_CODE_UNAVAILABLE") {
+      return res.status(409).json({
+        success: false,
+        message: "This promotion code was just redeemed or is no longer available. Please retry.",
+      });
+    }
     res.status(500).json({ success: false, message: "Server error creating property manager", error: error.message });
   }
 };
@@ -271,7 +385,7 @@ export const getPropertyManagerById = async (req, res) => {
     const { id } = req.params;
 
     const manager = await prisma.user.findUnique({
-      where: { id },
+      where: { id, role: "admin", deletedAt: null },
       select: {
         id: true,
         name: true,
@@ -279,6 +393,7 @@ export const getPropertyManagerById = async (req, res) => {
         phone: true,
         role: true,
         isActive: true,
+        subscriptionRequired: true,
         department: true,
         createdAt: true,
         updatedAt: true,
@@ -307,7 +422,7 @@ export const getPropertyManagerById = async (req, res) => {
       }),
       prisma.appSubscription.findFirst({
         where: { userId: id },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { startDate: "desc" }],
       }),
     ]);
 
@@ -315,14 +430,12 @@ export const getPropertyManagerById = async (req, res) => {
       success: true,
       manager: {
         ...manager,
-        status: manager.isActive ? "Active" : "Inactive",
-        subscription: subscription || {
-          planName: "Free Plan",
-          amount: 0,
-          status: "Active",
-          startDate: manager.createdAt,
-          endDate: "2036-01-01T00:00:00.000Z",
-        },
+        status: manager.subscriptionRequired
+          ? "Pending Subscription"
+          : manager.isActive
+            ? "Active"
+            : "Inactive",
+        subscription,
         properties: properties.map((p) => ({
           id: p.id,
           name: p.name,
@@ -336,6 +449,85 @@ export const getPropertyManagerById = async (req, res) => {
   } catch (error) {
     console.error("Superadmin Get Property Manager Details Error:", error);
     res.status(500).json({ success: false, message: "Server error fetching manager details", error: error.message });
+  }
+};
+
+export const updatePropertyManager = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, email, phone, department } = req.body;
+    const manager = await prisma.user.findFirst({
+      where: { id, role: "admin", deletedAt: null },
+    });
+
+    if (!manager) {
+      return res.status(404).json({ success: false, message: "Property Manager not found" });
+    }
+
+    const normalizedEmail = email?.trim().toLowerCase();
+    if (normalizedEmail && normalizedEmail !== manager.email) {
+      const emailOwner = await prisma.user.findUnique({
+        where: { email: normalizedEmail },
+        select: { id: true },
+      });
+      if (emailOwner) {
+        return res.status(409).json({
+          success: false,
+          message: "A user with this email address already exists.",
+        });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data: {
+        ...(name !== undefined ? { name: name.trim() } : {}),
+        ...(normalizedEmail !== undefined ? { email: normalizedEmail } : {}),
+        ...(phone !== undefined ? { phone: phone.trim() || null } : {}),
+        ...(department !== undefined ? { department: department.trim() || null } : {}),
+        updatedAt: new Date().toISOString(),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        department: true,
+        isActive: true,
+        createdAt: true,
+      },
+    });
+
+    res.status(200).json({ success: true, manager: updated });
+  } catch (error) {
+    console.error("Superadmin Update Property Manager Error:", error);
+    res.status(500).json({ success: false, message: "Server error updating property manager", error: error.message });
+  }
+};
+
+export const deletePropertyManager = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const manager = await prisma.user.findFirst({
+      where: { id, role: "admin", deletedAt: null },
+      select: { id: true },
+    });
+    if (!manager) {
+      return res.status(404).json({ success: false, message: "Property Manager not found" });
+    }
+
+    const now = new Date().toISOString();
+    await prisma.user.update({
+      where: { id },
+      data: { isActive: false, deletedAt: now, updatedAt: now },
+    });
+    res.status(200).json({
+      success: true,
+      message: "Property manager deleted. Related property records have been retained.",
+    });
+  } catch (error) {
+    console.error("Superadmin Delete Property Manager Error:", error);
+    res.status(500).json({ success: false, message: "Server error deleting property manager", error: error.message });
   }
 };
 
@@ -376,7 +568,8 @@ export const togglePropertyManagerStatus = async (req, res) => {
 // @access  Private (Admin only)
 export const getSuperadminCustomers = async (req, res) => {
   try {
-    const { search, page = 1, limit = 50 } = req.query;
+    const { search, type = "all" } = req.query;
+    const normalizedType = String(type).toLowerCase();
 
     const userWhere = {
       role: "customer",
@@ -392,7 +585,7 @@ export const getSuperadminCustomers = async (req, res) => {
     }
 
     const [registeredCustomers, tenants] = await Promise.all([
-      prisma.user.findMany({
+      normalizedType === "tenant" ? Promise.resolve([]) : prisma.user.findMany({
         where: userWhere,
         select: {
           id: true,
@@ -405,8 +598,21 @@ export const getSuperadminCustomers = async (req, res) => {
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.tenant.findMany({
-        where: { deletedAt: null },
+      normalizedType === "customer" ? Promise.resolve([]) : prisma.tenant.findMany({
+        where: {
+          deletedAt: null,
+          isDeleted: false,
+          ...(search && String(search).trim()
+            ? {
+                OR: [
+                  { name: { contains: String(search).trim(), mode: "insensitive" } },
+                  { email: { contains: String(search).trim(), mode: "insensitive" } },
+                  { phone: { contains: String(search).trim(), mode: "insensitive" } },
+                  { qatarId: { contains: String(search).trim(), mode: "insensitive" } },
+                ],
+              }
+            : {}),
+        },
         select: {
           id: true,
           name: true,
@@ -469,7 +675,7 @@ export const getSuperadminCustomerById = async (req, res) => {
 
     // Check Tenant table first
     const tenant = await prisma.tenant.findUnique({
-      where: { id },
+      where: { id, deletedAt: null, isDeleted: false },
       include: {
         leases: {
           include: {
@@ -514,7 +720,7 @@ export const getSuperadminCustomerById = async (req, res) => {
 
     // Otherwise check User table for customer
     const user = await prisma.user.findUnique({
-      where: { id },
+      where: { id, role: "customer", deletedAt: null },
     });
 
     if (user) {
@@ -555,7 +761,7 @@ export const toggleCustomerStatus = async (req, res) => {
     const { id } = req.params;
 
     // Check Tenant table first
-    const tenant = await prisma.tenant.findUnique({ where: { id } });
+    const tenant = await prisma.tenant.findUnique({ where: { id, deletedAt: null, isDeleted: false } });
     if (tenant) {
       const newStatus = tenant.status === "active" ? "inactive" : "active";
       const updatedTenant = await prisma.tenant.update({
@@ -575,7 +781,7 @@ export const toggleCustomerStatus = async (req, res) => {
     }
 
     // Otherwise check User table (role: customer)
-    const user = await prisma.user.findUnique({ where: { id } });
+    const user = await prisma.user.findUnique({ where: { id, role: "customer", deletedAt: null } });
     if (user) {
       const updatedUser = await prisma.user.update({
         where: { id },
@@ -597,6 +803,48 @@ export const toggleCustomerStatus = async (req, res) => {
   } catch (error) {
     console.error("Toggle Customer Status Error:", error);
     res.status(500).json({ success: false, message: "Server error toggling customer status", error: error.message });
+  }
+};
+
+export const deleteSuperadminCustomer = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const now = new Date().toISOString();
+    const tenant = await prisma.tenant.findFirst({
+      where: { id, deletedAt: null, isDeleted: false },
+      select: { id: true },
+    });
+
+    if (tenant) {
+      await prisma.tenant.update({
+        where: { id },
+        data: { isDeleted: true, status: "inactive", deletedAt: now, updatedAt: now },
+      });
+      return res.status(200).json({
+        success: true,
+        message: "Tenant deleted. Lease and payment history have been retained.",
+      });
+    }
+
+    const customer = await prisma.user.findFirst({
+      where: { id, role: "customer", deletedAt: null },
+      select: { id: true },
+    });
+    if (!customer) {
+      return res.status(404).json({ success: false, message: "Customer or tenant not found" });
+    }
+
+    await prisma.user.update({
+      where: { id },
+      data: { isActive: false, deletedAt: now, updatedAt: now },
+    });
+    return res.status(200).json({
+      success: true,
+      message: "Customer deleted. Related enquiry records have been retained.",
+    });
+  } catch (error) {
+    console.error("Superadmin Delete Customer/Tenant Error:", error);
+    res.status(500).json({ success: false, message: "Server error deleting customer or tenant", error: error.message });
   }
 };
 
@@ -633,12 +881,158 @@ export const getSuperadminSubscriptions = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      plans,
+      plans: plans.map(discountedPlan),
       activeSubscriptions: enrichedSubs,
     });
   } catch (error) {
     console.error("Superadmin Subscriptions Error:", error);
     res.status(500).json({ success: false, message: "Server error fetching subscriptions", error: error.message });
+  }
+};
+
+export const getSubscriptionPlanDetails = async (req, res) => {
+  try {
+    const plan = await prisma.subscriptionPlan.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!plan) {
+      return res.status(404).json({ success: false, message: "Subscription plan not found." });
+    }
+
+    const subscriptions = await prisma.appSubscription.findMany({
+      where: {
+        OR: [
+          { planId: plan.id },
+          { planId: null, planName: plan.name },
+        ],
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    const userIds = [...new Set(subscriptions.map((sub) => sub.userId))];
+    const subscriptionIds = subscriptions.map((sub) => sub.id);
+    const [users, payments, promoCodes] = await Promise.all([
+      prisma.user.findMany({
+        where: { id: { in: userIds } },
+        select: { id: true, name: true, email: true, phone: true },
+      }),
+      prisma.subscriptionPayment.findMany({
+        where: { subscriptionId: { in: subscriptionIds } },
+        orderBy: { paymentDate: "desc" },
+      }),
+      prisma.promoCode.findMany({
+        where: { planId: plan.id },
+        orderBy: { createdAt: "desc" },
+      }),
+    ]);
+
+    const subscribers = subscriptions.map((subscription) => ({
+      ...subscription,
+      manager: users.find((user) => user.id === subscription.userId) || null,
+      payments: payments.filter((payment) => payment.subscriptionId === subscription.id),
+    }));
+
+    res.status(200).json({
+      success: true,
+      plan: discountedPlan(plan),
+      subscribers,
+      promoCodes,
+    });
+  } catch (error) {
+    console.error("Superadmin Subscription Plan Details Error:", error);
+    res.status(500).json({ success: false, message: "Server error fetching plan details.", error: error.message });
+  }
+};
+
+export const getAppSubscriptionDetails = async (req, res) => {
+  try {
+    const subscription = await prisma.appSubscription.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!subscription) {
+      return res.status(404).json({ success: false, message: "Subscription not found." });
+    }
+
+    const [manager, payments] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: subscription.userId },
+        select: { id: true, name: true, email: true, phone: true },
+      }),
+      prisma.subscriptionPayment.findMany({
+        where: { subscriptionId: subscription.id },
+        orderBy: { paymentDate: "desc" },
+      }),
+    ]);
+
+    res.status(200).json({ success: true, subscription: { ...subscription, manager, payments } });
+  } catch (error) {
+    console.error("Superadmin Subscription Details Error:", error);
+    res.status(500).json({ success: false, message: "Server error fetching subscription details.", error: error.message });
+  }
+};
+
+export const updateAppSubscription = async (req, res) => {
+  try {
+    const existing = await prisma.appSubscription.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Subscription not found." });
+    }
+
+    const { planId, status, startDate, endDate } = req.body;
+    const data = { updatedAt: new Date().toISOString() };
+    if (status !== undefined) data.status = String(status);
+    if (startDate !== undefined) {
+      const parsed = parseOptionalDate(startDate);
+      if (!parsed) return res.status(400).json({ success: false, message: "A valid start date is required." });
+      data.startDate = parsed;
+    }
+    if (endDate !== undefined) {
+      const parsed = parseOptionalDate(endDate);
+      if (!parsed) return res.status(400).json({ success: false, message: "A valid end date is required." });
+      data.endDate = parsed;
+    }
+    if (planId !== undefined) {
+      const plan = await prisma.subscriptionPlan.findFirst({
+        where: { id: planId, status: "Active" },
+      });
+      if (!plan) return res.status(404).json({ success: false, message: "Active subscription plan not found." });
+      Object.assign(data, {
+        planId: plan.id,
+        planName: plan.name,
+        originalAmount: plan.price,
+        discountAmount: plan.price - discountedPlan(plan).finalPrice,
+        amount: discountedPlan(plan).finalPrice,
+        promoCodeId: null,
+        promoCode: null,
+      });
+    }
+
+    const subscription = await prisma.appSubscription.update({
+      where: { id: req.params.id },
+      data,
+    });
+    res.status(200).json({ success: true, subscription });
+  } catch (error) {
+    console.error("Superadmin Update Subscription Error:", error);
+    res.status(500).json({ success: false, message: "Server error updating subscription.", error: error.message });
+  }
+};
+
+export const cancelAppSubscription = async (req, res) => {
+  try {
+    const subscription = await prisma.appSubscription.update({
+      where: { id: req.params.id },
+      data: { status: "Cancelled", updatedAt: new Date().toISOString() },
+    });
+    res.status(200).json({
+      success: true,
+      message: "Subscription cancelled; billing history has been retained.",
+      subscription,
+    });
+  } catch (error) {
+    console.error("Superadmin Cancel Subscription Error:", error);
+    res.status(500).json({ success: false, message: "Server error cancelling subscription.", error: error.message });
   }
 };
 
@@ -650,6 +1044,7 @@ export const createSubscriptionPlan = async (req, res) => {
     const {
       name,
       price,
+      discountPercent = 0,
       currency = "QR",
       billingPeriod = "Monthly",
       properties = 0,
@@ -658,14 +1053,20 @@ export const createSubscriptionPlan = async (req, res) => {
       isPopular = false,
     } = req.body;
 
-    if (!name || price === undefined) {
+    const parsedPrice = Number(price);
+    const parsedDiscount = Number(discountPercent);
+    if (!name || price === undefined || !Number.isFinite(parsedPrice) || parsedPrice < 0) {
       return res.status(400).json({ success: false, message: "Plan name and price are required" });
+    }
+    if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0 || parsedDiscount > 100) {
+      return res.status(400).json({ success: false, message: "Discount percentage must be between 0 and 100." });
     }
 
     const plan = await prisma.subscriptionPlan.create({
       data: {
-        name,
-        price: parseFloat(price),
+        name: name.trim(),
+        price: parsedPrice,
+        discountPercent: parsedDiscount,
         currency,
         billingPeriod,
         properties: parseInt(properties) || 0,
@@ -678,7 +1079,7 @@ export const createSubscriptionPlan = async (req, res) => {
       },
     });
 
-    res.status(201).json({ success: true, message: "Subscription plan created successfully", plan });
+    res.status(201).json({ success: true, message: "Subscription plan created successfully", plan: discountedPlan(plan) });
   } catch (error) {
     console.error("Create Plan Error:", error);
     res.status(500).json({ success: false, message: "Server error creating plan", error: error.message });
@@ -691,11 +1092,24 @@ export const createSubscriptionPlan = async (req, res) => {
 export const updateSubscriptionPlan = async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, price, currency, billingPeriod, properties, staff, features, isPopular, status } = req.body;
+    const { name, price, discountPercent, currency, billingPeriod, properties, staff, features, isPopular, status } = req.body;
 
     const data = { updatedAt: new Date().toISOString() };
-    if (name !== undefined) data.name = name;
-    if (price !== undefined) data.price = parseFloat(price);
+    if (name !== undefined) data.name = name.trim();
+    if (price !== undefined) {
+      const parsedPrice = Number(price);
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        return res.status(400).json({ success: false, message: "Plan price must be a non-negative number." });
+      }
+      data.price = parsedPrice;
+    }
+    if (discountPercent !== undefined) {
+      const parsedDiscount = Number(discountPercent);
+      if (!Number.isFinite(parsedDiscount) || parsedDiscount < 0 || parsedDiscount > 100) {
+        return res.status(400).json({ success: false, message: "Discount percentage must be between 0 and 100." });
+      }
+      data.discountPercent = parsedDiscount;
+    }
     if (currency !== undefined) data.currency = currency;
     if (billingPeriod !== undefined) data.billingPeriod = billingPeriod;
     if (properties !== undefined) data.properties = parseInt(properties) || 0;
@@ -709,7 +1123,7 @@ export const updateSubscriptionPlan = async (req, res) => {
       data,
     });
 
-    res.status(200).json({ success: true, message: "Plan updated successfully", plan });
+    res.status(200).json({ success: true, message: "Plan updated successfully", plan: discountedPlan(plan) });
   } catch (error) {
     console.error("Update Plan Error:", error);
     res.status(500).json({ success: false, message: "Server error updating plan", error: error.message });
@@ -733,7 +1147,7 @@ export const toggleSubscriptionPlanStatus = async (req, res) => {
       data: { status: newStatus, updatedAt: new Date().toISOString() },
     });
 
-    res.status(200).json({ success: true, message: `Plan marked as ${newStatus}`, plan: updated });
+    res.status(200).json({ success: true, message: `Plan marked as ${newStatus}`, plan: discountedPlan(updated) });
   } catch (error) {
     console.error("Toggle Plan Status Error:", error);
     res.status(500).json({ success: false, message: "Server error toggling plan status", error: error.message });
@@ -751,6 +1165,283 @@ export const deleteSubscriptionPlan = async (req, res) => {
   } catch (error) {
     console.error("Delete Plan Error:", error);
     res.status(500).json({ success: false, message: "Server error deleting plan", error: error.message });
+  }
+};
+
+export const getPromoCodes = async (req, res) => {
+  try {
+    const promoCodes = await prisma.promoCode.findMany({
+      include: { plan: { select: { id: true, name: true } } },
+      orderBy: { createdAt: "desc" },
+    });
+    res.status(200).json({ success: true, promoCodes });
+  } catch (error) {
+    console.error("Superadmin Promo Codes Error:", error);
+    res.status(500).json({ success: false, message: "Server error fetching promo codes.", error: error.message });
+  }
+};
+
+const validatePromoCodeInput = (body) => {
+  const code = String(body.code || "").trim().toUpperCase();
+  const campaignName = String(body.campaignName || "").trim();
+  const discountPercent = Number(body.discountPercent);
+  const maxRedemptions =
+    body.maxRedemptions === "" || body.maxRedemptions === null || body.maxRedemptions === undefined
+      ? null
+      : Number(body.maxRedemptions);
+  const startsAt = body.startsAt ? parseOptionalDate(body.startsAt) : null;
+  const endsAt = body.endsAt ? parseOptionalDate(body.endsAt) : null;
+
+  if (!/^[A-Z0-9_-]{3,32}$/.test(code)) {
+    return { error: "Promo code must be 3-32 letters, numbers, underscores, or hyphens." };
+  }
+  if (!campaignName) return { error: "Campaign name is required." };
+  if (!Number.isFinite(discountPercent) || discountPercent <= 0 || discountPercent > 100) {
+    return { error: "Promo discount must be greater than 0 and no more than 100%." };
+  }
+  if (body.startsAt && !startsAt) return { error: "Promo start date is invalid." };
+  if (body.endsAt && !endsAt) return { error: "Promo end date is invalid." };
+  if (startsAt && endsAt && startsAt > endsAt) {
+    return { error: "Promo end date must be after its start date." };
+  }
+  if (maxRedemptions !== null && (!Number.isInteger(maxRedemptions) || maxRedemptions < 1)) {
+    return { error: "Maximum redemptions must be a positive whole number." };
+  }
+
+  return {
+    value: {
+      code,
+      campaignName,
+      description: body.description?.trim() || null,
+      discountPercent,
+      planId: body.planId || null,
+      startsAt,
+      endsAt,
+      maxRedemptions,
+      ...(body.status ? { status: body.status === "Inactive" ? "Inactive" : "Active" } : {}),
+      updatedAt: new Date().toISOString(),
+    },
+  };
+};
+
+export const createPromoCode = async (req, res) => {
+  try {
+    const validation = validatePromoCodeInput(req.body);
+    if (validation.error) return res.status(400).json({ success: false, message: validation.error });
+
+    if (validation.value.planId) {
+      const plan = await prisma.subscriptionPlan.findUnique({
+        where: { id: validation.value.planId },
+        select: { id: true },
+      });
+      if (!plan) return res.status(404).json({ success: false, message: "Selected plan was not found." });
+    }
+
+    const promoCode = await prisma.promoCode.create({
+      data: {
+        ...validation.value,
+        redemptionCount: 0,
+        createdAt: new Date().toISOString(),
+      },
+    });
+    res.status(201).json({ success: true, promoCode });
+  } catch (error) {
+    if (error.code === "P2002") {
+      return res.status(409).json({ success: false, message: "That promo code already exists." });
+    }
+    console.error("Superadmin Create Promo Code Error:", error);
+    res.status(500).json({ success: false, message: "Server error creating promo code.", error: error.message });
+  }
+};
+
+export const updatePromoCode = async (req, res) => {
+  try {
+    const validation = validatePromoCodeInput(req.body);
+    if (validation.error) return res.status(400).json({ success: false, message: validation.error });
+    const current = await prisma.promoCode.findUnique({ where: { id: req.params.id } });
+    if (!current) return res.status(404).json({ success: false, message: "Promo code not found." });
+    if (current.redemptionCount > 0 && validation.value.code !== current.code) {
+      return res.status(400).json({ success: false, message: "A redeemed promo code cannot be renamed." });
+    }
+
+    const promoCode = await prisma.promoCode.update({
+      where: { id: req.params.id },
+      data: validation.value,
+    });
+    res.status(200).json({ success: true, promoCode });
+  } catch (error) {
+    if (error.code === "P2002") {
+      return res.status(409).json({ success: false, message: "That promo code already exists." });
+    }
+    console.error("Superadmin Update Promo Code Error:", error);
+    res.status(500).json({ success: false, message: "Server error updating promo code.", error: error.message });
+  }
+};
+
+export const deletePromoCode = async (req, res) => {
+  try {
+    const promoCode = await prisma.promoCode.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, redemptionCount: true },
+    });
+    if (!promoCode) return res.status(404).json({ success: false, message: "Promo code not found." });
+
+    if (promoCode.redemptionCount > 0) {
+      await prisma.promoCode.update({
+        where: { id: promoCode.id },
+        data: { status: "Inactive", updatedAt: new Date().toISOString() },
+      });
+      return res.status(200).json({
+        success: true,
+        message: "Promo code deactivated to preserve redemption history.",
+      });
+    }
+
+    await prisma.promoCode.delete({ where: { id: promoCode.id } });
+    res.status(200).json({ success: true, message: "Promo code deleted." });
+  } catch (error) {
+    console.error("Superadmin Delete Promo Code Error:", error);
+    res.status(500).json({ success: false, message: "Server error deleting promo code.", error: error.message });
+  }
+};
+
+export const getSuperadminPayments = async (req, res) => {
+  try {
+    const { propertyId, startDate, endDate, source = "all", page = 1, limit = 50 } = req.query;
+    const rentalWhere = {};
+    if (propertyId) {
+      rentalWhere.OR = [
+        { propertyId: String(propertyId) },
+        { room: { propertyId: String(propertyId) } },
+        { lease: { propertyId: String(propertyId) } },
+      ];
+    }
+    if (startDate || endDate) {
+      rentalWhere.paymentDate = {
+        ...(startDate ? { gte: parsePaymentDateBound(startDate) } : {}),
+        ...(endDate ? { lte: parsePaymentDateBound(endDate, true) } : {}),
+      };
+    }
+
+    const shouldGetRent = source === "all" || source === "rent";
+    const shouldGetSubscriptions = !propertyId && (source === "all" || source === "subscription");
+    const [rentalPayments, subscriptionPayments, properties] = await Promise.all([
+      shouldGetRent
+        ? prisma.tenantPayment.findMany({
+            where: rentalWhere,
+            include: {
+              tenant: { select: { id: true, name: true, email: true, phone: true } },
+              room: {
+                select: {
+                  number: true,
+                  property: { select: { id: true, name: true } },
+                },
+              },
+              lease: {
+                select: { property: { select: { id: true, name: true } } },
+              },
+              createdBy: { select: { name: true } },
+              receivedBy: { select: { name: true } },
+            },
+            orderBy: { paymentDate: "desc" },
+            take: 1000,
+          })
+        : [],
+      shouldGetSubscriptions
+        ? prisma.subscriptionPayment.findMany({
+            where: {
+              ...(startDate || endDate
+                ? {
+                    paymentDate: {
+                      ...(startDate ? { gte: parsePaymentDateBound(startDate) } : {}),
+                      ...(endDate ? { lte: parsePaymentDateBound(endDate, true) } : {}),
+                    },
+                  }
+                : {}),
+            },
+            orderBy: { paymentDate: "desc" },
+            take: 1000,
+          })
+        : [],
+      prisma.property.findMany({
+        where: { deletedAt: null },
+        select: { id: true, name: true },
+        orderBy: { name: "asc" },
+      }),
+    ]);
+
+    const subscriptionIds = [...new Set(subscriptionPayments.map((payment) => payment.subscriptionId))];
+    const subscriptions = subscriptionIds.length
+      ? await prisma.appSubscription.findMany({
+          where: { id: { in: subscriptionIds } },
+        })
+      : [];
+    const managerIds = [...new Set(subscriptions.map((sub) => sub.userId))];
+    const managers = managerIds.length
+      ? await prisma.user.findMany({
+          where: { id: { in: managerIds } },
+          select: { id: true, name: true, email: true },
+        })
+      : [];
+
+    const normalizedRentalPayments = rentalPayments.map((payment) => {
+      const property = payment.room?.property || payment.lease?.property ||
+        properties.find((item) => item.id === payment.propertyId) || null;
+      return {
+        id: payment.id,
+        source: "rent",
+        amount: payment.amount,
+        status: "Paid",
+        paymentDate: payment.paymentDate,
+        paymentMethod: payment.paymentMethod,
+        reference: payment.receiptNumber || payment.transactionId || "",
+        payerName: payment.tenant?.name || "Tenant",
+        payerEmail: payment.tenant?.email || "",
+        propertyId: property?.id || payment.propertyId || null,
+        propertyName: property?.name || "Unassigned property",
+        unit: payment.room?.number || "",
+        notes: payment.notes || "",
+        receivedBy: payment.receivedBy?.name || payment.createdBy?.name || "",
+        isSecurityDeposit: payment.isSecurityDeposit,
+      };
+    });
+    const normalizedSubscriptionPayments = subscriptionPayments.map((payment) => {
+      const subscription = subscriptions.find((item) => item.id === payment.subscriptionId);
+      const manager = managers.find((item) => item.id === subscription?.userId);
+      return {
+        id: payment.id,
+        source: "subscription",
+        amount: payment.amount,
+        status: payment.status,
+        paymentDate: payment.paymentDate,
+        paymentMethod: "Subscription",
+        reference: payment.id,
+        payerName: manager?.name || "Property manager",
+        payerEmail: manager?.email || "",
+        propertyId: null,
+        propertyName: "—",
+        unit: "",
+        notes: `${subscription?.planName || "Subscription"}${subscription?.promoCode ? ` • Promo ${subscription.promoCode}` : ""}`,
+        receivedBy: "",
+        isSecurityDeposit: false,
+      };
+    });
+
+    const allPayments = [...normalizedRentalPayments, ...normalizedSubscriptionPayments]
+      .sort((a, b) => new Date(b.paymentDate).getTime() - new Date(a.paymentDate).getTime());
+    const parsedPage = Math.max(1, Number(page) || 1);
+    const parsedLimit = Math.min(200, Math.max(1, Number(limit) || 50));
+    res.status(200).json({
+      success: true,
+      total: allPayments.length,
+      page: parsedPage,
+      limit: parsedLimit,
+      payments: allPayments.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit),
+      properties,
+    });
+  } catch (error) {
+    console.error("Superadmin Payments Error:", error);
+    res.status(500).json({ success: false, message: "Server error fetching platform payments.", error: error.message });
   }
 };
 

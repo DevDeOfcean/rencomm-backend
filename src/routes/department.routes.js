@@ -12,7 +12,7 @@ const router = express.Router();
 
 router
   .route("/")
-  .get(protect, getDepartments)
+  .get(protect, checkPermission("view_departments"), getDepartments)
   .post(protect, checkPermission("manage_departments"), createDepartment);
 
 router

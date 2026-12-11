@@ -1,6 +1,4 @@
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma } from "../config/database.js";
 
 const PLAN_LIMITS = {
   'Basic Plan': { properties: 5, tenants: 20, tenantManagement: false },

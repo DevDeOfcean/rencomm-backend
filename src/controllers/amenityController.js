@@ -1,6 +1,4 @@
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma } from "../config/database.js";
 
 // @desc    Add a new amenity to a tenant
 // @route   POST /api/tenants/:id/amenities

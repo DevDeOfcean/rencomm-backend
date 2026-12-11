@@ -1,5 +1,6 @@
 import { prisma } from "../config/database.js";
 import { getPresignedFileUrls } from "../config/s3.js";
+import { isEnquiryOwner } from "../utils/enquiryAccess.js";
 
 // @desc    Get all enquiries (scoped to tenant if caller is tenant)
 // @route   GET /api/enquiries
@@ -10,6 +11,9 @@ export const getAllEnquiries = async (req, res) => {
 
     if (req.user && (req.user.role === "tenant" || req.user.role === "customer")) {
       const orConditions = [{ tenantId: req.user.id }];
+      if (req.user.role === "customer") {
+        orConditions.push({ customerId: req.user.id });
+      }
       if (req.user.phone) {
         orConditions.push({ phone: req.user.phone });
       }
@@ -97,12 +101,13 @@ export const createEnquiry = async (req, res) => {
   try {
     const { name, phone, type, details, propertyId } = req.body;
 
-    const isTenant = req.user && (req.user.role === "tenant" || req.user.role === "customer");
-    let tenantId = isTenant ? req.user.id : (req.body.tenantId || null);
+    const isTenantOrCustomer =
+      req.user && (req.user.role === "tenant" || req.user.role === "customer");
+    let tenantId = isTenantOrCustomer ? null : (req.body.tenantId || null);
 
     // If caller is tenant/customer, look up tenant record to resolve true tenantId & propertyId
     let tenant = null;
-    if (isTenant) {
+    if (isTenantOrCustomer) {
       tenant = await prisma.tenant.findFirst({
         where: {
           OR: [
@@ -158,6 +163,7 @@ export const createEnquiry = async (req, res) => {
         status: "Pending",
         propertyId: finalPropertyId,
         tenantId: tenantId,
+        customerId: req.user?.role === "customer" ? req.user.id : null,
         createdAt: now,
         updatedAt: now,
       },
@@ -292,9 +298,17 @@ export const deleteEnquiry = async (req, res) => {
       });
     }
 
-    // If caller is tenant, ensure ownership
-    if (req.user && req.user.role === "tenant") {
-      if (enquiry.tenantId !== req.user.id && enquiry.phone !== req.user.phone) {
+    if (req.user?.role === "tenant" || req.user?.role === "customer") {
+      let linkedTenantId = null;
+      if (req.user.role === "customer" && req.user.email) {
+        const linkedTenant = await prisma.tenant.findFirst({
+          where: { email: req.user.email, isDeleted: false },
+          select: { id: true },
+        });
+        linkedTenantId = linkedTenant?.id ?? null;
+      }
+
+      if (!isEnquiryOwner(enquiry, req.user, linkedTenantId)) {
         return res.status(403).json({
           success: false,
           message: "Not authorized to delete this enquiry",

@@ -1,6 +1,12 @@
 import { prisma } from "../config/database.js";
+import {
+  createQatarIdVerificationRequest,
+  notifyProfileChange,
+} from "./verificationController.js";
 import { calculateTenantFinancials } from "../utils/tenantCalculations.js";
+import { calculateLeaseRentDue } from "../utils/rentProration.js";
 import { getPresignedFileUrls } from "../config/s3.js";
+import { getAccessScopeIds } from "../utils/userPermissions.js";
 
 // @desc    Get all tenants
 // @route   GET /api/tenants
@@ -22,14 +28,15 @@ export const getTenants = async (req, res) => {
 
     // Build query
     const where = { deletedAt: null };
+    const andConditions = [];
 
     if (search) {
-      where.OR = [
+      andConditions.push({ OR: [
         { name: { contains: search, mode: "insensitive" } },
         { phone: { contains: search } },
         { email: { contains: search, mode: "insensitive" } },
         { qatarId: { contains: search, mode: "insensitive" } },
-      ];
+      ] });
     }
 
     if (tenantId) {
@@ -46,27 +53,33 @@ export const getTenants = async (req, res) => {
       where.propertyId = resolvedPropertyId;
     }
 
-    // Role-based validation: Admins only see tenants currently residing in their properties (or unassigned tenants created by them / with active lease)
+    // Include tenants with lease history so ended leases remain visible to their property admin.
     if (req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      where.OR = [
-        { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } },
-        { assignedRoom: { property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } } },
+      const accessScopeIds = getAccessScopeIds(req.user);
+      andConditions.push({ OR: [
+        { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } },
+        { assignedRoom: { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } } },
         {
           AND: [
             { propertyId: null },
             { assignedRoomId: null },
             {
               OR: [
-                { leases: { some: { status: "active", property: { OR: [{ createdById: req.user.id }, { ownerId: req.user.id }] } } } },
-                { createdById: req.user.id },
+                { leases: { some: { property: { OR: [{ createdById: { in: accessScopeIds } }, { ownerId: { in: accessScopeIds } }] } } } },
+                { createdById: { in: accessScopeIds } },
+                { ownerId: { in: accessScopeIds } },
               ],
             },
           ],
         },
-      ];
+      ] });
     } else if (createdById) {
       // Superadmin can filter by createdById
       where.createdById = createdById;
+    }
+
+    if (andConditions.length > 0) {
+      where.AND = andConditions;
     }
 
     if (status) {
@@ -110,14 +123,28 @@ export const getTenants = async (req, res) => {
         passportBackDoc: true,
         qatarIdDoc: true,
         leases: {
-          where: { status: "active" },
+          orderBy: { createdAt: "desc" },
+          take: 1,
           select: {
             id: true,
+            tenantId: true,
+            roomId: true,
+            propertyId: true,
             rentAmount: true,
+            securityDeposit: true,
             startDate: true,
             endDate: true,
+            isRecurring: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+            property: {
+              select: { id: true, name: true },
+            },
+            room: {
+              select: { id: true, number: true, floorName: true },
+            },
           },
-          take: 1,
         },
       },
       take: parseInt(limit),
@@ -130,7 +157,9 @@ export const getTenants = async (req, res) => {
     // Calculate financials for each tenant in the current list
     const tenantsWithFinancials = await Promise.all(
       tenants.map(async (tenant) => {
-        const activeLease = tenant.leases?.[0];
+        const latestLease = tenant.leases?.[0];
+        const activeLease =
+          latestLease?.status === "active" ? latestLease : null;
         const [signedPassportFront, signedPassportBack, signedQatarId, fin] =
           await Promise.all([
             getPresignedFileUrls(tenant.passportFrontDoc || []),
@@ -147,12 +176,13 @@ export const getTenants = async (req, res) => {
           rentAmount: activeLease?.rentAmount || null,
           contractStartDate: activeLease?.startDate || null,
           contractEndDate: activeLease?.endDate || null,
+          renewalLease: latestLease || null,
           financials: {
             totalAmount: fin.totalAmount,
             totalPaid: fin.totalPaid,
             totalPending: fin.totalPending,
           },
-          leases: undefined, // Remove leases array from response
+          leases: undefined,
         };
       }),
     );
@@ -208,6 +238,28 @@ export const getTenantById = async (req, res) => {
         success: false,
         message: "Tenant not found",
       });
+    }
+
+    if (req.user.role === "staff") {
+      const accessScopeIds = getAccessScopeIds(req.user);
+      const managesTenant =
+        accessScopeIds.includes(tenant.createdById) ||
+        accessScopeIds.includes(tenant.ownerId) ||
+        accessScopeIds.includes(tenant.property?.createdById) ||
+        accessScopeIds.includes(tenant.property?.ownerId) ||
+        accessScopeIds.includes(tenant.assignedRoom?.property?.createdById) ||
+        accessScopeIds.includes(tenant.assignedRoom?.property?.ownerId) ||
+        tenant.leases.some(
+          (lease) =>
+            accessScopeIds.includes(lease.property?.createdById) ||
+            accessScopeIds.includes(lease.property?.ownerId),
+        );
+      if (!managesTenant) {
+        return res.status(403).json({
+          success: false,
+          message: "You cannot access tenants from another organization.",
+        });
+      }
     }
 
     // Get payment history from unified system
@@ -398,6 +450,10 @@ export const createTenant = async (req, res) => {
           propertyId: finalPropertyId,
           status: "active",
           createdById: req.user.id,
+          ownerId:
+            req.user.role === "staff"
+              ? req.user.ownerId || req.user.createdById
+              : undefined,
           updatedById: req.user.id,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -603,6 +659,18 @@ export const uploadDocuments = async (req, res) => {
     const newPassportBack = getNewPaths("passportBackDoc");
     const newQatarId = getNewPaths("qatarIdDoc");
 
+    const isTenantSelf = req.user.role === "tenant";
+    let qatarIdVerificationPending = false;
+    if (isTenantSelf && newQatarId.length > 0) {
+      await createQatarIdVerificationRequest({
+        subjectType: "tenant",
+        tenantId: tenant.id,
+        requestedQatarIdDoc: newQatarId,
+        subjectName: tenant.name,
+      });
+      qatarIdVerificationPending = true;
+    }
+
     // Update Tenant with appended lists
     const updatedTenant = await prisma.tenant.update({
       where: { id: req.params.id },
@@ -615,7 +683,9 @@ export const uploadDocuments = async (req, res) => {
           ...(tenant.passportBackDoc || []),
           ...newPassportBack,
         ],
-        qatarIdDoc: [...(tenant.qatarIdDoc || []), ...newQatarId],
+        ...(isTenantSelf
+          ? {}
+          : { qatarIdDoc: [...(tenant.qatarIdDoc || []), ...newQatarId] }),
         ...(req.user.role !== 'tenant' && { updatedById: req.user.id }),
       },
       include: {
@@ -720,6 +790,31 @@ export const updateTenant = async (req, res) => {
 
     const finalPropertyId =
       assignedPropertyId !== undefined ? assignedPropertyId : propertyId;
+
+    const isTenantSelf = req.user.role === "tenant";
+    const nextQatarId =
+      qatarId !== undefined ? (qatarId ? qatarId.toString().trim() : null) : undefined;
+    const tenantQatarIdChanged =
+      isTenantSelf &&
+      nextQatarId !== undefined &&
+      nextQatarId !== null &&
+      nextQatarId !== (tenant.qatarId || null);
+
+    let qatarIdVerificationPending = false;
+    if (tenantQatarIdChanged) {
+      await createQatarIdVerificationRequest({
+        subjectType: "tenant",
+        tenantId: tenant.id,
+        requestedQatarId: nextQatarId,
+        subjectName: name || tenant.name,
+      });
+      qatarIdVerificationPending = true;
+    }
+
+    const changedFields = [];
+    if (name && name !== tenant.name) changedFields.push("name");
+    if (email !== undefined && email !== tenant.email) changedFields.push("email");
+    if (phone && phone !== tenant.phone) changedFields.push("phone");
 
     const updatedTenant = await prisma.$transaction(async (tx) => {
       // 1. Check if room assignment is changing
@@ -862,7 +957,9 @@ export const updateTenant = async (req, res) => {
           name,
           email,
           phone,
-          qatarId: qatarId !== undefined ? (qatarId ? qatarId.toString().trim() : null) : undefined,
+          qatarId: isTenantSelf
+            ? undefined
+            : (qatarId !== undefined ? (qatarId ? qatarId.toString().trim() : null) : undefined),
           rentAmount: rentAmount !== undefined ? parseFloat(rentAmount) : undefined,
           contractStartDate: contractStartDate !== undefined ? (contractStartDate ? new Date(contractStartDate).toISOString() : null) : undefined,
           contractEndDate: calculatedEndDate !== undefined ? calculatedEndDate : (contractEndDate !== undefined ? (contractEndDate ? new Date(contractEndDate).toISOString() : null) : undefined),
@@ -1430,34 +1527,7 @@ export const getLeasesByTenantId = async (req, res) => {
     // 2. Calculate totals for each lease
     const enrichedLeases = await Promise.all(
       leases.map(async (lease) => {
-        // Calculate Total Due for this lease
-        let totalDue = 0;
-        const now = new Date();
-        const todayUTC = Date.UTC(
-          now.getUTCFullYear(),
-          now.getUTCMonth(),
-          now.getUTCDate(),
-        );
-
-        const startYear = new Date(lease.startDate).getUTCFullYear();
-        const startMonth = new Date(lease.startDate).getUTCMonth();
-        const startDay = new Date(lease.startDate).getUTCDate();
-        const startDateUTC = Date.UTC(startYear, startMonth, startDay);
-
-        let endUTC;
-        if (lease.endDate) {
-          const endYear = new Date(lease.endDate).getUTCFullYear();
-          const endMonth = new Date(lease.endDate).getUTCMonth();
-          const endDay = new Date(lease.endDate).getUTCDate();
-          endUTC = Date.UTC(endYear, endMonth, endDay);
-        } else {
-          endUTC = todayUTC;
-        }
-
-        const diffTime = Math.max(0, endUTC - startDateUTC);
-        const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-        const periods = Math.floor(diffDays / 30) + 1;
-        totalDue = periods * lease.rentAmount;
+        const rentDue = calculateLeaseRentDue(lease);
 
         // Calculate Total Paid for this lease
         const tenantPayments = await prisma.tenantPayment.findMany({
@@ -1470,8 +1540,7 @@ export const getLeasesByTenantId = async (req, res) => {
           tenantPayments.reduce((sum, p) => sum + (p.amount || 0), 0) +
           securityDepositPaid;
 
-        // Adjust totalDue for security deposit
-        totalDue += securityDepositPaid;
+        const totalDue = rentDue + securityDepositPaid;
 
         const totalPending = Math.max(0, totalDue - totalPaid);
 

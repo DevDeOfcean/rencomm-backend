@@ -1,5 +1,11 @@
 import { prisma } from "../config/database.js";
+import { randomUUID } from "node:crypto";
+import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import {
+  findLinkedTenantByPhone,
+  findTenantByPhone,
+} from "../utils/tenantLookup.js";
 
 // Generate JWT Token
 const generateToken = (id, role) => {
@@ -8,99 +14,86 @@ const generateToken = (id, role) => {
   });
 };
 
-// Helper to find tenant by any phone format (with or without country code, spaces, plus)
-const findTenantByPhone = async (phoneInput) => {
-  if (!phoneInput) return null;
-
-  const raw = phoneInput.trim();
-  const digitsOnly = raw.replace(/[^0-9]/g, "");
-
-  if (!digitsOnly) return null;
-
-  // Strip GCC & common country code prefixes (974, 971, 966, 968, 973, 965, 91, 1, etc.)
-  let localDigits = digitsOnly;
+const normalizePhone = (phoneInput) => {
+  let digits = String(phoneInput || "").replace(/\D/g, "");
   for (const prefix of ["974", "971", "966", "968", "973", "965", "91", "1"]) {
-    if (localDigits.startsWith(prefix) && localDigits.length > prefix.length + 5) {
-      localDigits = localDigits.slice(prefix.length);
+    if (digits.startsWith(prefix) && digits.length > prefix.length + 5) {
+      digits = digits.slice(prefix.length);
       break;
     }
   }
-
-  // Last 7 to 8 digits
-  const lastDigits = localDigits.length >= 7 ? localDigits.slice(-8) : localDigits;
-
-  // 1. Direct search in DB
-  const tenant = await prisma.tenant.findFirst({
-    where: {
-      deletedAt: null,
-      OR: [
-        { phone: { equals: raw } },
-        { phone: { contains: raw } },
-        { phone: { contains: digitsOnly } },
-        { phone: { contains: localDigits } },
-        { phone: { contains: lastDigits } },
-      ],
-    },
-    include: {
-      assignedRoom: { include: { property: true } },
-    },
-  });
-
-  if (tenant) return tenant;
-
-  // 2. Fallback: Compare normalized digits of all active tenants
-  const allTenants = await prisma.tenant.findMany({
-    where: { deletedAt: null },
-    include: {
-      assignedRoom: { include: { property: true } },
-    },
-  });
-
-  return (
-    allTenants.find((t) => {
-      if (!t.phone) return false;
-      const tDigits = t.phone.replace(/[^0-9]/g, "");
-      return (
-        tDigits === digitsOnly ||
-        tDigits === localDigits ||
-        tDigits.endsWith(localDigits) ||
-        localDigits.endsWith(tDigits) ||
-        tDigits.endsWith(lastDigits) ||
-        tDigits.includes(localDigits) ||
-        localDigits.includes(tDigits)
-      );
-    }) || null
-  );
+  return digits.length >= 8 ? digits.slice(-8) : digits;
 };
 
-// @desc    Request OTP for tenant login
+const findCustomerByPhone = async (phoneInput) => {
+  const phoneKey = normalizePhone(phoneInput);
+  if (!phoneKey) return null;
+
+  const customers = await prisma.user.findMany({
+    where: {
+      role: "customer",
+      deletedAt: null,
+      phone: { not: null },
+    },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      phone: true,
+      qatarId: true,
+      isActive: true,
+      passportFrontDoc: true,
+      passportBackDoc: true,
+      qatarIdDoc: true,
+      otherDocs: true,
+    },
+  });
+
+  return customers.find((customer) => normalizePhone(customer.phone) === phoneKey) || null;
+};
+
+const createCustomerForPhone = async (phone) => {
+  const now = new Date().toISOString();
+  const password = await bcrypt.hash(randomUUID(), 10);
+
+  return prisma.user.create({
+    data: {
+      name: "Customer",
+      email: `customer-${randomUUID()}@rencomm.invalid`,
+      password,
+      phone: phone.trim(),
+      role: "customer",
+      joinDate: now,
+      createdAt: now,
+      updatedAt: now,
+      isActive: true,
+      permissions: [],
+      passportFrontDoc: [],
+      passportBackDoc: [],
+      qatarIdDoc: [],
+      otherDocs: [],
+    },
+  });
+};
+
+// @desc    Request OTP for tenant or customer login
 // @route   POST /api/tenant-auth/login
 // @access  Public
 export const requestOtp = async (req, res) => {
   try {
     const { phone } = req.body;
 
-    if (!phone) {
+    if (typeof phone !== "string" || !phone.trim()) {
       return res.status(400).json({ success: false, message: "Please provide a phone number" });
     }
 
-    const tenant = await findTenantByPhone(phone);
-
-    if (!tenant) {
-      return res.status(404).json({
-        success: false,
-        message: "No active tenant found with this phone number",
-      });
-    }
-
-    // For development, we'll return a static OTP. 
-    // In production, integrate Twilio/SNS here.
+    // For development, we'll return a static OTP. In production, integrate SMS here.
     const devOtp = "123456";
     
     res.status(200).json({
       success: true,
       message: "OTP sent successfully to your phone number",
-      dev_otp: devOtp 
+      dev_otp: devOtp,
     });
 
   } catch (error) {
@@ -116,7 +109,7 @@ export const verifyOtp = async (req, res) => {
   try {
     const { phone, otp } = req.body;
 
-    if (!phone || !otp) {
+    if (typeof phone !== "string" || !phone.trim() || !otp) {
       return res.status(400).json({ success: false, message: "Please provide phone number and OTP" });
     }
 
@@ -126,31 +119,57 @@ export const verifyOtp = async (req, res) => {
     }
 
     const tenant = await findTenantByPhone(phone);
+    if (tenant) {
+      const accessToken = generateToken(tenant.id, "tenant");
 
-    if (!tenant) {
-      return res.status(404).json({ success: false, message: "Tenant not found" });
+      return res.status(200).json({
+        success: true,
+        message: "Login successful",
+        accessToken,
+        user: {
+          id: tenant.id,
+          name: tenant.name,
+          email: tenant.email,
+          phone: tenant.phone,
+          qatarId: tenant.qatarId,
+          role: "tenant",
+          room: tenant.assignedRoom?.number,
+          property: tenant.assignedRoom?.property?.name,
+          passportFrontDoc: tenant.passportFrontDoc || [],
+          passportBackDoc: tenant.passportBackDoc || [],
+          qatarIdDoc: tenant.qatarIdDoc || [],
+        },
+      });
     }
 
-    // Create token with role 'tenant'
-    const accessToken = generateToken(tenant.id, "tenant");
+    let customer = await findCustomerByPhone(phone);
+    if (customer && !customer.isActive) {
+      return res.status(401).json({
+        success: false,
+        message: "Your account has been deactivated. Please contact support.",
+      });
+    }
+    if (!customer) {
+      customer = await createCustomerForPhone(phone);
+    }
 
-    res.status(200).json({
+    const accessToken = generateToken(customer.id, "customer");
+    return res.status(200).json({
       success: true,
       message: "Login successful",
       accessToken,
       user: {
-        id: tenant.id,
-        name: tenant.name,
-        email: tenant.email,
-        phone: tenant.phone,
-        qatarId: tenant.qatarId,
-        role: "tenant",
-        room: tenant.assignedRoom?.number,
-        property: tenant.assignedRoom?.property?.name,
-        passportFrontDoc: tenant.passportFrontDoc || [],
-        passportBackDoc: tenant.passportBackDoc || [],
-        qatarIdDoc: tenant.qatarIdDoc || [],
-      }
+        id: customer.id,
+        name: customer.name,
+        email: customer.email,
+        phone: customer.phone,
+        qatarId: customer.qatarId,
+        role: "customer",
+        passportFrontDoc: customer.passportFrontDoc || [],
+        passportBackDoc: customer.passportBackDoc || [],
+        qatarIdDoc: customer.qatarIdDoc || [],
+        otherDocs: customer.otherDocs || [],
+      },
     });
 
   } catch (error) {
@@ -224,5 +243,28 @@ export const getMe = async (req, res) => {
   } catch (error) {
     console.error(error);
     res.status(500).json({ success: false, message: "Server error", error: error.message });
+  }
+};
+
+export const getLinkedTenant = async (req, res) => {
+  try {
+    if (req.user.role !== "customer") {
+      return res.status(403).json({
+        success: false,
+        message: "Only customer accounts can use this lookup.",
+      });
+    }
+
+    const tenant = await findLinkedTenantByPhone(req.user.phone);
+    return res.status(200).json({
+      success: true,
+      tenantId: tenant?.id ?? null,
+    });
+  } catch (error) {
+    console.error("Error checking customer tenant link:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to check tenant status.",
+    });
   }
 };

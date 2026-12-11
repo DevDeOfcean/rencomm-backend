@@ -1,4 +1,5 @@
 import { prisma } from "../config/database.js";
+import { calculateLeaseRentDue, calculateTenantRentDue } from "./rentProration.js";
 
 /**
  * Calculates a tenant's total paid, total due, and total pending amounts.
@@ -17,59 +18,24 @@ export const calculateTenantFinancials = async (tenantId, leaseId = null) => {
   });
 
   let totalAmount = 0;
-  const now = new Date();
-  const todayUTC = Date.UTC(
-    now.getUTCFullYear(),
-    now.getUTCMonth(),
-    now.getUTCDate(),
-  );
 
   if (leases.length > 0) {
-    // Calculate due amount across selected leases
-    for (const lease of leases) {
-      const startYear = new Date(lease.startDate).getUTCFullYear();
-      const startMonth = new Date(lease.startDate).getUTCMonth();
-      const startDay = new Date(lease.startDate).getUTCDate();
-      const startDateUTC = Date.UTC(startYear, startMonth, startDay);
-
-      let endUTC;
-      if (lease.endDate) {
-        const endYear = new Date(lease.endDate).getUTCFullYear();
-        const endMonth = new Date(lease.endDate).getUTCMonth();
-        const endDay = new Date(lease.endDate).getUTCDate();
-        endUTC = Date.UTC(endYear, endMonth, endDay);
-      } else {
-        endUTC = todayUTC;
-      }
-
-      if (lease.isRecurring === false) {
-        // One-time fixed duration lease: the rentAmount is the total amount for the whole duration
-        totalAmount += lease.rentAmount;
-      } else {
-        // Recurring lease: calculate based on 30-day periods
-        const diffTime = Math.max(0, endUTC - startDateUTC);
-        const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-        const periods = Math.floor(diffDays / 30) + 1;
-        totalAmount += periods * lease.rentAmount;
-      }
-    }
+    totalAmount = leases.reduce(
+      (total, lease) => total + calculateLeaseRentDue(lease),
+      0,
+    );
   } else if (!leaseId) {
-    // Fallback: Calculate Total Due using legacy tenant fields (only if not restricted to a lease)
     const tenant = await prisma.tenant.findUnique({
       where: { id: tenantId },
-      select: { contractStartDate: true, rentAmount: true },
+      select: {
+        contractStartDate: true,
+        contractEndDate: true,
+        rentAmount: true,
+      },
     });
 
     if (tenant) {
-      const startYear = new Date(tenant.contractStartDate).getUTCFullYear();
-      const startMonth = new Date(tenant.contractStartDate).getUTCMonth();
-      const startDay = new Date(tenant.contractStartDate).getUTCDate();
-      const startDateUTC = Date.UTC(startYear, startMonth, startDay);
-
-      const diffTime = Math.max(0, todayUTC - startDateUTC);
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-      const periods = Math.floor(diffDays / 30) + 1;
-      totalAmount = periods * tenant.rentAmount;
+      totalAmount = calculateTenantRentDue(tenant);
     }
   }
 

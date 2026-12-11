@@ -5,13 +5,18 @@ import {
   updateEnquiryStatus,
   deleteEnquiry,
 } from "../controllers/enquiryController.js";
-import { protect, authorize } from "../middleware/auth.js";
+import { protect } from "../middleware/auth.js";
+import {
+  checkEnquirySubmissionPermission,
+  checkEnquiryDeletionPermission,
+  checkPermission,
+} from "../middleware/permissions.js";
 
 const router = express.Router();
 
-router.get("/", protect, getAllEnquiries);
-router.post("/", protect, createEnquiry);
-router.put("/:id/status", protect, updateEnquiryStatus);
-router.delete("/:id", protect, deleteEnquiry);
+router.get("/", protect, checkPermission("view_enquiries"), getAllEnquiries);
+router.post("/", protect, checkEnquirySubmissionPermission, createEnquiry);
+router.put("/:id/status", protect, checkPermission("manage_enquiries"), updateEnquiryStatus);
+router.delete("/:id", protect, checkEnquiryDeletionPermission, deleteEnquiry);
 
 export default router;

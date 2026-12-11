@@ -1,5 +1,22 @@
 import { prisma } from "../config/database.js";
 
+const isSuperAdmin = (user) =>
+  user?.role === "superadmin" || user?.role === "super_admin";
+
+const getOrganizationIds = (user) =>
+  [...new Set([user?.id, user?.ownerId, user?.createdById].filter(Boolean))];
+
+const canManageRole = (user, role) =>
+  isSuperAdmin(user) ||
+  getOrganizationIds(user).some(
+    (id) => id === role.createdById || id === role.ownerId,
+  );
+
+const permissionsAreWithinActorAccess = (user, permissions) =>
+  user?.role !== "staff" ||
+  (Array.isArray(permissions) &&
+    permissions.every((permission) => user.permissions?.includes(permission)));
+
 // @desc    Get all roles
 // @route   GET /api/roles
 // @access  Private (Admin only)
@@ -8,10 +25,11 @@ export const getRoles = async (req, res) => {
     const where = { deletedAt: null };
 
     // Tenant isolation: Property Admins only see roles they created or default/shared roles
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
+    if (req.user && !isSuperAdmin(req.user)) {
+      const organizationIds = getOrganizationIds(req.user);
       where.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
+        { createdById: { in: organizationIds } },
+        { ownerId: { in: organizationIds } },
         { createdById: null }, // System default roles accessible by all
       ];
     }
@@ -57,17 +75,14 @@ export const getRoleById = async (req, res) => {
     }
 
     // Role ownership validation
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      const isOwner =
-        role.createdById === req.user.id ||
-        role.ownerId === req.user.id ||
-        role.createdById === null;
-      if (!isOwner) {
-        return res.status(403).json({
-          success: false,
-          message: "You do not have permission to view this role",
-        });
-      }
+    if (
+      !canManageRole(req.user, role) &&
+      (role.createdById !== null || role.ownerId !== null)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "You do not have permission to view this role",
+      });
     }
 
     res.status(200).json({
@@ -98,16 +113,31 @@ export const createRole = async (req, res) => {
       });
     }
 
+    if (!Array.isArray(permissions)) {
+      return res.status(400).json({
+        success: false,
+        message: "Role permissions must be a list.",
+      });
+    }
+
+    if (!permissionsAreWithinActorAccess(req.user, permissions)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot assign permissions you do not have.",
+      });
+    }
+
     // Check if a role with this name already exists for THIS user / admin
     const existingWhere = {
       name: { equals: name.trim(), mode: "insensitive" },
       deletedAt: null,
     };
 
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
+    if (req.user && !isSuperAdmin(req.user)) {
+      const organizationIds = getOrganizationIds(req.user);
       existingWhere.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
+        { createdById: { in: organizationIds } },
+        { ownerId: { in: organizationIds } },
       ];
     }
 
@@ -128,7 +158,7 @@ export const createRole = async (req, res) => {
         description: description ? description.trim() : null,
         permissions: permissions || [],
         createdById: req.user?.id || null,
-        ownerId: req.user?.ownerId || req.user?.id || null,
+        ownerId: req.user?.ownerId || req.user?.createdById || req.user?.id || null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       },
@@ -167,14 +197,23 @@ export const updateRole = async (req, res) => {
       });
     }
 
+    if (
+      permissions !== undefined &&
+      (!Array.isArray(permissions) ||
+        !permissionsAreWithinActorAccess(req.user, permissions))
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot assign permissions you do not have.",
+      });
+    }
+
     // Verify ownership
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      if (role.createdById && role.createdById !== req.user.id && role.ownerId !== req.user.id) {
-        return res.status(403).json({
-          success: false,
-          message: "You cannot modify roles created by another property admin",
-        });
-      }
+    if (!canManageRole(req.user, role)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot modify roles created by another property admin",
+      });
     }
 
     // Duplicate name check within the user's organization
@@ -184,10 +223,11 @@ export const updateRole = async (req, res) => {
         deletedAt: null,
         id: { not: req.params.id },
       };
-      if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
+      if (req.user && !isSuperAdmin(req.user)) {
+        const organizationIds = getOrganizationIds(req.user);
         duplicateWhere.OR = [
-          { createdById: req.user.id },
-          { ownerId: req.user.id },
+          { createdById: { in: organizationIds } },
+          { ownerId: { in: organizationIds } },
         ];
       }
       const existingRole = await prisma.appRole.findFirst({
@@ -243,13 +283,11 @@ export const deleteRole = async (req, res) => {
     }
 
     // Verify ownership
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      if (role.createdById && role.createdById !== req.user.id && role.ownerId !== req.user.id) {
-        return res.status(403).json({
-          success: false,
-          message: "You cannot delete roles created by another property admin",
-        });
-      }
+    if (!canManageRole(req.user, role)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot delete roles created by another property admin",
+      });
     }
 
     // Check if any users are assigned to this role

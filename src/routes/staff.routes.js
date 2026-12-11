@@ -7,21 +7,39 @@ import {
   deleteStaff,
 } from "../controllers/staffController.js";
 import { protect } from "../middleware/auth.js";
-import { checkPermission } from "../middleware/permissions.js";
+import {
+  checkAllPermissions,
+  checkPermission,
+} from "../middleware/permissions.js";
 
 const router = express.Router();
 
 router.use(protect);
 
+const requireDepartmentPermissionWhenAssigned = (req, res, next) => {
+  const assignsDepartments =
+    Object.prototype.hasOwnProperty.call(req.body, "department") ||
+    Object.prototype.hasOwnProperty.call(req.body, "departments");
+  if (!assignsDepartments) return next();
+  return checkPermission("view_departments")(req, res, next);
+};
+
 router
   .route("/")
-  .get(getStaff)
-  .post(checkPermission("add_staffs"), createStaff);
+  .get(checkPermission("view_staffs", "assign_repairs"), getStaff)
+  .post(
+    checkAllPermissions("add_staffs", "view_roles", "view_departments"),
+    createStaff,
+  );
 
 router
   .route("/:id")
   .get(checkPermission("view_staffs"), getStaffById)
-  .put(checkPermission("edit_staffs"), updateStaff)
+  .put(
+    checkAllPermissions("edit_staffs", "view_roles"),
+    requireDepartmentPermissionWhenAssigned,
+    updateStaff,
+  )
   .delete(checkPermission("delete_staffs"), deleteStaff);
 
 export default router;

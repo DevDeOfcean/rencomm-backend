@@ -1,5 +1,43 @@
 import { prisma } from "../config/database.js";
 import bcrypt from "bcryptjs";
+import {
+  formatStaffUser,
+  serializeStaffDepartments,
+  staffDepartmentsFromPayload,
+} from "../utils/staffDepartments.js";
+
+const getOrganizationIds = (user) =>
+  [...new Set([user?.id, user?.ownerId, user?.createdById].filter(Boolean))];
+
+const isSuperAdmin = (user) =>
+  user?.role === "superadmin" || user?.role === "super_admin";
+
+const canManageStaffMember = (actor, staff) =>
+  isSuperAdmin(actor) ||
+  getOrganizationIds(actor).some(
+    (id) => id === staff.createdById || id === staff.ownerId,
+  );
+
+const canViewStaffMember = (actor, staff) =>
+  staff.id === actor?.id || canManageStaffMember(actor, staff);
+
+const canUseRole = (actor, role) =>
+  (role.createdById == null && role.ownerId == null) ||
+  getOrganizationIds(actor).some(
+    (id) => id === role.createdById || id === role.ownerId,
+  );
+
+const getOrganizationOwnerId = (user) =>
+  user?.role === "admin"
+    ? user.id
+    : user?.ownerId || user?.createdById || user?.id;
+
+const canAssignRole = (actor, role) =>
+  actor?.role !== "staff" ||
+  (Array.isArray(role?.permissions) &&
+    role.permissions.every((permission) =>
+      actor.permissions?.includes(permission),
+    ));
 
 // @desc    Get all staff
 // @route   GET /api/staff
@@ -8,25 +46,21 @@ export const getStaff = async (req, res) => {
   try {
     const { page = 1, limit = 10, isActive, search } = req.query;
 
-    if (req.user && req.user.role === "staff") {
-      return res.status(403).json({
-        success: false,
-        message: "Access denied. Only property admins can access staff management.",
-      });
-    }
-
     const where = {
       role: "staff",
       deletedAt: null,
     };
 
-    // If caller is property admin, only show staff created by them or in their organization
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      where.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
-        { id: req.user.id },
-      ];
+    const andConditions = [];
+    if (req.user && !isSuperAdmin(req.user)) {
+      const organizationIds = getOrganizationIds(req.user);
+      andConditions.push({
+        OR: [
+          { createdById: { in: organizationIds } },
+          { ownerId: { in: organizationIds } },
+          { id: req.user.id },
+        ],
+      });
     }
 
     if (isActive !== undefined) {
@@ -34,25 +68,26 @@ export const getStaff = async (req, res) => {
     }
 
     if (search) {
-      where.OR = [
+      andConditions.push({
+        OR: [
         { name: { contains: search, mode: "insensitive" } },
         { email: { contains: search, mode: "insensitive" } },
         { phone: { contains: search, mode: "insensitive" } },
-      ];
+        ],
+      });
     }
+    if (andConditions.length > 0) where.AND = andConditions;
 
     const staff = await prisma.user.findMany({
       where,
+      include: { appRole: { select: { id: true, name: true, permissions: true } } },
       take: parseInt(limit),
       skip: (parseInt(page) - 1) * parseInt(limit),
       orderBy: { createdAt: "desc" },
     });
 
     // Remove password from response
-    const staffWithoutPassword = staff.map((user) => {
-      const { password, ...userWithoutPassword } = user;
-      return userWithoutPassword;
-    });
+    const staffWithoutPassword = staff.map(formatStaffUser);
 
     const count = await prisma.user.count({ where });
 
@@ -85,6 +120,7 @@ export const getStaffById = async (req, res) => {
         role: "staff",
         deletedAt: null,
       },
+      include: { appRole: { select: { id: true, name: true, permissions: true } } },
     });
 
     if (!staff) {
@@ -94,11 +130,16 @@ export const getStaffById = async (req, res) => {
       });
     }
 
-    // const { password, ...staffWithoutPassword } = staff;
+    if (!canViewStaffMember(req.user, staff)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot access staff from another organization.",
+      });
+    }
 
     res.status(200).json({
       success: true,
-      staff: staff, // return staff with password
+      staff: formatStaffUser(staff),
     });
   } catch (error) {
     console.error(error);
@@ -115,13 +156,6 @@ export const getStaffById = async (req, res) => {
 // @access  Private (Admin only)
 export const createStaff = async (req, res) => {
   try {
-    if (req.user && req.user.role === "staff") {
-      return res.status(403).json({
-        success: false,
-        message: "Staff members cannot create staff. Only property admins have this authority.",
-      });
-    }
-
     const {
       name,
       email,
@@ -129,9 +163,46 @@ export const createStaff = async (req, res) => {
       password,
       employeeId,
       department,
-      permissions,
       roleId,
     } = req.body;
+
+    if (!password || password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: "A password of at least 6 characters is required.",
+      });
+    }
+
+    const assignedDepartments = staffDepartmentsFromPayload(req.body, department);
+    if (assignedDepartments.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "At least one department is required for every staff account.",
+      });
+    }
+
+    if (!roleId) {
+      return res.status(400).json({
+        success: false,
+        message: "A role is required for every staff account.",
+      });
+    }
+
+    const assignedRole = await prisma.appRole.findFirst({
+      where: { id: roleId, deletedAt: null },
+    });
+    if (!assignedRole || !canUseRole(req.user, assignedRole)) {
+      return res.status(400).json({
+        success: false,
+        message: "Select a valid role from your organization.",
+      });
+    }
+    if (!canAssignRole(req.user, assignedRole)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot assign permissions you do not have.",
+      });
+    }
 
     // Sanitize employeeId: convert empty/whitespace string to null to allow multiple "empty" values despite uniqueness constraint
     const sanitizedEmployeeId =
@@ -166,24 +237,6 @@ export const createStaff = async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    let staffPermissions = permissions || [
-      "view_properties",
-      "view_tenants",
-      "add_payments",
-      "view_repairs",
-      "edit_repairs",
-    ];
-
-    // If roleId is provided, fetch role permissions
-    if (roleId) {
-      const role = await prisma.appRole.findUnique({
-        where: { id: roleId },
-      });
-      if (role) {
-        staffPermissions = role.permissions;
-      }
-    }
-
     const staff = await prisma.user.create({
       data: {
         name,
@@ -192,23 +245,22 @@ export const createStaff = async (req, res) => {
         password: hashedPassword,
         role: "staff",
         employeeId: sanitizedEmployeeId,
-        department,
-        permissions: staffPermissions,
-        appRoleId: roleId || null,
+        department: serializeStaffDepartments(assignedDepartments),
+        permissions: assignedRole.permissions,
+        appRoleId: assignedRole.id,
         createdById: req.user.id,
         updatedById: req.user.id,
+        ownerId: getOrganizationOwnerId(req.user),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         joinDate: new Date().toISOString(), // Default joinDate if not provided
       },
     });
 
-    const { password: _, ...staffWithoutPassword } = staff;
-
     res.status(201).json({
       success: true,
       message: "Staff member created successfully",
-      staff: staffWithoutPassword,
+      staff: formatStaffUser({ ...staff, appRole: assignedRole }),
     });
   } catch (error) {
     console.error(error);
@@ -232,20 +284,12 @@ export const createStaff = async (req, res) => {
 // @access  Private (Admin only)
 export const updateStaff = async (req, res) => {
   try {
-    if (req.user && req.user.role === "staff") {
-      return res.status(403).json({
-        success: false,
-        message: "Staff members cannot modify staff. Only property admins have this authority.",
-      });
-    }
-
     const {
       name,
       email,
       phone,
       employeeId,
       department,
-      permissions,
       isActive,
       roleId,
       password, // Add password to destructuring
@@ -261,12 +305,31 @@ export const updateStaff = async (req, res) => {
         role: "staff",
         deletedAt: null,
       },
+      include: { appRole: { select: { id: true, name: true, permissions: true } } },
     });
 
     if (!staff) {
       return res.status(404).json({
         success: false,
         message: "Staff member not found",
+      });
+    }
+
+    if (!canManageStaffMember(req.user, staff)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot update staff from another organization.",
+      });
+    }
+
+    const hasDepartmentPayload =
+      Object.prototype.hasOwnProperty.call(req.body, "department") ||
+      Object.prototype.hasOwnProperty.call(req.body, "departments");
+    const updatedDepartments = staffDepartmentsFromPayload(req.body, staff.department);
+    if (hasDepartmentPayload && updatedDepartments.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "At least one department is required for every staff account.",
       });
     }
 
@@ -296,17 +359,28 @@ export const updateStaff = async (req, res) => {
       }
     }
 
-    let staffPermissions = permissions;
-
-    // If roleId is provided and different, update permissions
-    if (roleId) {
-      // If roleId changed OR if we are just ensuring permissions match role (optional)
-      // For now, if roleId is sent, we update permissions.
-      const role = await prisma.appRole.findUnique({
-        where: { id: roleId },
+    let assignedRole = staff.appRole;
+    if (Object.prototype.hasOwnProperty.call(req.body, "roleId")) {
+      if (!roleId) {
+        return res.status(400).json({
+          success: false,
+          message: "A role is required for every staff account.",
+        });
+      }
+      assignedRole = await prisma.appRole.findFirst({
+        where: { id: roleId, deletedAt: null },
       });
-      if (role) {
-        staffPermissions = role.permissions;
+      if (!assignedRole || !canUseRole(req.user, assignedRole)) {
+        return res.status(400).json({
+          success: false,
+          message: "Select a valid role from your organization.",
+        });
+      }
+      if (!canAssignRole(req.user, assignedRole)) {
+        return res.status(403).json({
+          success: false,
+          message: "You cannot assign permissions you do not have.",
+        });
       }
     }
 
@@ -320,26 +394,32 @@ export const updateStaff = async (req, res) => {
     const updatedStaff = await prisma.user.update({
       where: { id: req.params.id },
       data: {
-        name,
-        email,
-        phone,
-        password: hashedPassword, // Update password if provided
-        employeeId,
-        permissions: staffPermissions,
-        department,
-        isActive,
-        appRoleId: roleId,
+        ...(name !== undefined ? { name } : {}),
+        ...(email !== undefined ? { email } : {}),
+        ...(phone !== undefined ? { phone } : {}),
+        ...(hashedPassword ? { password: hashedPassword } : {}),
+        ...(employeeId !== undefined ? { employeeId: sanitizedEmployeeId } : {}),
+        ...(hasDepartmentPayload
+          ? {
+              department: serializeStaffDepartments(updatedDepartments),
+            }
+          : {}),
+        ...(isActive !== undefined ? { isActive } : {}),
+        ...(assignedRole
+          ? {
+              appRoleId: assignedRole.id,
+              permissions: assignedRole.permissions,
+            }
+          : {}),
         updatedById: req.user.id,
         updatedAt: new Date().toISOString(),
       },
     });
 
-    const { password: _, ...staffWithoutPassword } = updatedStaff;
-
     res.status(200).json({
       success: true,
       message: "Staff member updated successfully",
-      staff: staffWithoutPassword,
+      staff: formatStaffUser({ ...updatedStaff, appRole: assignedRole }),
     });
   } catch (error) {
     console.error(error);
@@ -363,13 +443,6 @@ export const updateStaff = async (req, res) => {
 // @access  Private (Admin only)
 export const deleteStaff = async (req, res) => {
   try {
-    if (req.user && req.user.role === "staff") {
-      return res.status(403).json({
-        success: false,
-        message: "Staff members cannot delete staff. Only property admins have this authority.",
-      });
-    }
-
     const staff = await prisma.user.findFirst({
       where: {
         id: req.params.id,
@@ -381,6 +454,13 @@ export const deleteStaff = async (req, res) => {
       return res.status(404).json({
         success: false,
         message: "Staff member not found",
+      });
+    }
+
+    if (!canManageStaffMember(req.user, staff)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot delete staff from another organization.",
       });
     }
 

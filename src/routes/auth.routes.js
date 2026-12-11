@@ -14,6 +14,12 @@ import {
 } from "../controllers/authController.js";
 import { protect } from "../middleware/auth.js";
 import upload from "../middleware/upload.js";
+import {
+  registerPropertyAdmin,
+  loginPropertyAdmin,
+  getPendingPropertyAdmin,
+  updatePendingPropertyAdmin,
+} from "../controllers/propertyAdminAuthController.js";
 
 const router = express.Router();
 
@@ -27,6 +33,10 @@ const customerUploadFields = upload.fields([
 
 router.post("/register", register);
 router.post("/login", login);
+router.post("/property-admin/register", registerPropertyAdmin);
+router.post("/property-admin/login", loginPropertyAdmin);
+router.get("/property-admin/pending-registration", getPendingPropertyAdmin);
+router.put("/property-admin/pending-registration", updatePendingPropertyAdmin);
 router.post("/refresh", refreshToken);
 router.post("/logout", protect, logout);
 router.get("/me", protect, getMe);

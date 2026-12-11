@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import { prisma } from "../config/database.js";
+import { getEffectivePermissions } from "../utils/userPermissions.js";
 
 // Protect routes - verify JWT token
 export const protect = async (req, res, next) => {
@@ -74,10 +75,7 @@ export const protect = async (req, res, next) => {
         }
       }
       if (user) {
-        mergedPermissions = [
-          ...(user.permissions || []),
-          ...(user.appRole?.permissions || []),
-        ];
+        mergedPermissions = getEffectivePermissions(user);
         delete user.password;
       }
     }
@@ -93,6 +91,16 @@ export const protect = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: "User account is deactivated",
+      });
+    }
+
+    if (
+      user.role === "tenant" &&
+      (user.isDeleted || user.deletedAt || user.status !== "active")
+    ) {
+      return res.status(401).json({
+        success: false,
+        message: "Tenant account is inactive or deleted.",
       });
     }
 
@@ -174,10 +182,7 @@ export const optionalProtect = async (req, res, next) => {
         include: { appRole: true },
       });
       if (user) {
-        const mergedPermissions = [
-          ...(user.permissions || []),
-          ...(user.appRole?.permissions || []),
-        ];
+        const mergedPermissions = getEffectivePermissions(user);
         delete user.password;
         user.permissions = mergedPermissions;
       }

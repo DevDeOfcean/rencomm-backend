@@ -1,19 +1,57 @@
 import { prisma } from "../config/database.js";
+import {
+  parseStaffDepartments,
+  serializeStaffDepartments,
+} from "../utils/staffDepartments.js";
+
+const isSuperAdmin = (user) =>
+  user?.role === "superadmin" || user?.role === "super_admin";
+
+const getOrganizationIds = (user) =>
+  [...new Set([user?.id, user?.ownerId, user?.createdById].filter(Boolean))];
+
+const getOrganizationFilter = (user) => {
+  if (!user || isSuperAdmin(user)) return {};
+  const organizationIds = getOrganizationIds(user);
+  return {
+    OR: [
+      { createdById: { in: organizationIds } },
+      { ownerId: { in: organizationIds } },
+    ],
+  };
+};
+
+const canManageDepartment = (user, department) =>
+  !user ||
+  isSuperAdmin(user) ||
+  department.createdById == null ||
+  getOrganizationIds(user).some(
+    (id) => id === department.createdById || id === department.ownerId,
+  );
+
+const getStaffCount = async (departmentName, user) => {
+  const staff = await prisma.user.findMany({
+    where: {
+      role: "staff",
+      deletedAt: null,
+      ...getOrganizationFilter(user),
+    },
+    select: { department: true },
+  });
+  return staff.filter((member) =>
+    parseStaffDepartments(member.department).includes(departmentName),
+  ).length;
+};
 
 // @desc    Get all departments
 // @route   GET /api/departments
 // @access  Private
 export const getDepartments = async (req, res) => {
   try {
-    const where = {};
+    const where = getOrganizationFilter(req.user);
 
-    // Tenant isolation: Property Admins only see departments they created or default/shared departments
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      where.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
-        { createdById: null },
-      ];
+    if (req.user && !isSuperAdmin(req.user)) {
+      where.OR.push({ createdById: null });
     }
 
     const departments = await prisma.department.findMany({
@@ -24,20 +62,7 @@ export const getDepartments = async (req, res) => {
     // Staff count scoped to the organization
     const departmentsWithStaffCount = await Promise.all(
       departments.map(async (dept) => {
-        const staffWhere = {
-          department: dept.name,
-          role: "staff",
-          deletedAt: null,
-        };
-        if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-          staffWhere.OR = [
-            { createdById: req.user.id },
-            { ownerId: req.user.id },
-          ];
-        }
-        const staffCount = await prisma.user.count({
-          where: staffWhere,
-        });
+        const staffCount = await getStaffCount(dept.name, req.user);
         return { ...dept, staffCount };
       })
     );
@@ -75,10 +100,11 @@ export const createDepartment = async (req, res) => {
     const existingWhere = {
       name: { equals: name.trim(), mode: "insensitive" },
     };
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
+    if (req.user && !isSuperAdmin(req.user)) {
+      const organizationIds = getOrganizationIds(req.user);
       existingWhere.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
+        { createdById: { in: organizationIds } },
+        { ownerId: { in: organizationIds } },
       ];
     }
 
@@ -98,7 +124,7 @@ export const createDepartment = async (req, res) => {
         name: name.trim(),
         description: description ? description.trim() : null,
         createdById: req.user?.id || null,
-        ownerId: req.user?.ownerId || req.user?.id || null,
+        ownerId: req.user?.ownerId || req.user?.createdById || req.user?.id || null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       },
@@ -139,13 +165,11 @@ export const updateDepartment = async (req, res) => {
     }
 
     // Verify ownership
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      if (existingDept.createdById && existingDept.createdById !== req.user.id && existingDept.ownerId !== req.user.id) {
-        return res.status(403).json({
-          success: false,
-          message: "You cannot modify departments created by another property admin",
-        });
-      }
+    if (!canManageDepartment(req.user, existingDept)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot modify departments created by another property admin",
+      });
     }
 
     const oldName = existingDept.name;
@@ -160,31 +184,44 @@ export const updateDepartment = async (req, res) => {
     });
 
     if (name && name.trim() !== oldName) {
-      await prisma.user.updateMany({
-        where: { department: oldName },
-        data: { department: name.trim() },
+      const staff = await prisma.user.findMany({
+        where: {
+          role: "staff",
+          deletedAt: null,
+          ...getOrganizationFilter(req.user),
+        },
+        select: { id: true, department: true },
       });
+      for (const member of staff) {
+        const departments = parseStaffDepartments(member.department);
+        if (departments.includes(oldName)) {
+          await prisma.user.update({
+            where: { id: member.id },
+            data: {
+              department: serializeStaffDepartments(
+                departments.map((departmentName) =>
+                  departmentName === oldName ? name.trim() : departmentName,
+                ),
+              ),
+            },
+          });
+        }
+      }
 
+      const properties = await prisma.property.findMany({
+        where: getOrganizationFilter(req.user),
+        select: { id: true },
+      });
       await prisma.repairRequest.updateMany({
-        where: { department: oldName },
+        where: {
+          department: oldName,
+          propertyId: { in: properties.map((property) => property.id) },
+        },
         data: { department: name.trim() },
       });
     }
 
-    const staffWhere = {
-      department: department.name,
-      role: "staff",
-      deletedAt: null,
-    };
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      staffWhere.OR = [
-        { createdById: req.user.id },
-        { ownerId: req.user.id },
-      ];
-    }
-    const staffCount = await prisma.user.count({
-      where: staffWhere,
-    });
+    const staffCount = await getStaffCount(department.name, req.user);
 
     res.status(200).json({
       success: true,
@@ -220,11 +257,49 @@ export const deleteDepartment = async (req, res) => {
     }
 
     // Verify ownership
-    if (req.user && req.user.role !== "superadmin" && req.user.role !== "super_admin") {
-      if (existingDept.createdById && existingDept.createdById !== req.user.id && existingDept.ownerId !== req.user.id) {
-        return res.status(403).json({
-          success: false,
-          message: "You cannot delete departments created by another property admin",
+    if (!canManageDepartment(req.user, existingDept)) {
+      return res.status(403).json({
+        success: false,
+        message: "You cannot delete departments created by another property admin",
+      });
+    }
+
+    const staff = await prisma.user.findMany({
+      where: {
+        role: "staff",
+        deletedAt: null,
+        ...getOrganizationFilter(req.user),
+      },
+      select: { id: true, department: true },
+    });
+    const staffDepartmentUpdates = staff.map((member) => {
+      const currentDepartments = parseStaffDepartments(member.department);
+      return {
+        id: member.id,
+        currentDepartments,
+        remainingDepartments: currentDepartments.filter(
+          (name) => name !== existingDept.name,
+        ),
+      };
+    });
+    if (
+      staffDepartmentUpdates.some(
+        ({ currentDepartments, remainingDepartments }) =>
+          currentDepartments.length > 0 && remainingDepartments.length === 0,
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "This department is the only department assigned to a staff member and cannot be deleted.",
+      });
+    }
+
+    for (const { id: staffId, currentDepartments, remainingDepartments } of staffDepartmentUpdates) {
+      if (remainingDepartments.length !== currentDepartments.length) {
+        await prisma.user.update({
+          where: { id: staffId },
+          data: { department: serializeStaffDepartments(remainingDepartments) },
         });
       }
     }

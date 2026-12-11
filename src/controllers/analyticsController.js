@@ -1,4 +1,9 @@
 import { prisma } from "../config/database.js";
+import { getAccessScopeIds } from "../utils/userPermissions.js";
+import { calculateTenantRentDue } from "../utils/rentProration.js";
+
+const isSuperAdmin = (user) =>
+  user && (user.role === "superadmin" || user.role === "super_admin");
 
 // @desc    Get staff collections
 // @route   GET /api/analytics/staff-collections
@@ -6,6 +11,7 @@ import { prisma } from "../config/database.js";
 export const getStaffCollections = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
+    const accessScopeIds = getAccessScopeIds(req.user);
 
     const where = {
       isSecurityDeposit: false,
@@ -15,6 +21,43 @@ export const getStaffCollections = async (req, res) => {
       where.paymentDate = {};
       if (startDate) where.paymentDate.gte = startDate;
       if (endDate) where.paymentDate.lte = endDate;
+    }
+
+    // Role-based validation: Admins only see payments related to their own properties or tenants
+    if (!isSuperAdmin(req.user)) {
+      const adminProperties = await prisma.property.findMany({
+        where: {
+          OR: [
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+          ],
+        },
+        select: { id: true },
+      });
+      const propertyIds = adminProperties.map((property) => property.id);
+
+      where.OR = [
+        { propertyId: { in: propertyIds } },
+        { room: { propertyId: { in: propertyIds } } },
+        { lease: { propertyId: { in: propertyIds } } },
+        {
+          tenant: {
+            OR: [
+              { propertyId: { in: propertyIds } },
+              { assignedRoom: { propertyId: { in: propertyIds } } },
+              {
+                property: {
+                  OR: [
+                    { createdById: { in: accessScopeIds } },
+                    { ownerId: { in: accessScopeIds } },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+        { createdById: { in: accessScopeIds } },
+      ];
     }
 
     // Group payments by staff (using receivedById)
@@ -33,10 +76,20 @@ export const getStaffCollections = async (req, res) => {
     const staffIds = groupedPayments
       .map((p) => p.receivedById)
       .filter((id) => id !== null);
+
+    const staffWhere = {
+      id: { in: staffIds },
+    };
+    if (!isSuperAdmin(req.user)) {
+      staffWhere.OR = [
+        { createdById: { in: accessScopeIds } },
+        { ownerId: { in: accessScopeIds } },
+        { id: { in: accessScopeIds } },
+      ];
+    }
+
     const staffMembers = await prisma.user.findMany({
-      where: {
-        id: { in: staffIds },
-      },
+      where: staffWhere,
       select: {
         id: true,
         name: true,
@@ -48,6 +101,9 @@ export const getStaffCollections = async (req, res) => {
     const collections = groupedPayments
       .map((group) => {
         const staff = staffMembers.find((s) => s.id === group.receivedById);
+        if (!staff && !isSuperAdmin(req.user)) {
+          return null;
+        }
         return {
           staffId: group.receivedById || "unknown",
           staffName: staff ? staff.name : "System/Unknown",
@@ -56,6 +112,7 @@ export const getStaffCollections = async (req, res) => {
           paymentCount: group._count._all,
         };
       })
+      .filter((item) => item !== null && item.totalAmount > 0)
       .sort((a, b) => b.totalAmount - a.totalAmount);
 
     const totalCollected = collections.reduce(
@@ -84,12 +141,74 @@ export const getStaffCollections = async (req, res) => {
 export const getTenantSummary = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
+    const accessScopeIds = getAccessScopeIds(req.user);
 
-    // Get all active tenants
+    const tenantWhere = {
+      isDeleted: false,
+      status: "active",
+    };
+
+    // Role-based validation: Admins only see tenants belonging to their properties
+    if (!isSuperAdmin(req.user)) {
+      tenantWhere.OR = [
+        {
+          property: {
+            OR: [
+              { createdById: { in: accessScopeIds } },
+              { ownerId: { in: accessScopeIds } },
+            ],
+          },
+        },
+        {
+          assignedRoom: {
+            property: {
+              OR: [
+                { createdById: { in: accessScopeIds } },
+                { ownerId: { in: accessScopeIds } },
+              ],
+            },
+          },
+        },
+        {
+          AND: [
+            { propertyId: null },
+            { assignedRoomId: null },
+            {
+              OR: [
+                {
+                  leases: {
+                    some: {
+                      status: "active",
+                      property: {
+                        OR: [
+                          { createdById: { in: accessScopeIds } },
+                          { ownerId: { in: accessScopeIds } },
+                        ],
+                      },
+                    },
+                  },
+                },
+                { createdById: { in: accessScopeIds } },
+                { ownerId: { in: accessScopeIds } },
+              ],
+            },
+          ],
+        },
+      ];
+    }
+
+    // Get all active tenants for this admin
     const tenants = await prisma.tenant.findMany({
-      where: {
-        isDeleted: false,
-        status: "active",
+      where: tenantWhere,
+      include: {
+        leases: {
+          select: {
+            rentAmount: true,
+            startDate: true,
+            endDate: true,
+            isRecurring: true,
+          },
+        },
       },
     });
 
@@ -97,86 +216,109 @@ export const getTenantSummary = async (req, res) => {
     let totalPending = 0;
     let totalTenants = tenants.length;
 
-    const wherePayments = {
-      tenantId: { in: tenants.map((t) => t.id) },
-      isSecurityDeposit: false,
+    const tenantIds = tenants.map((t) => t.id);
+
+    if (tenantIds.length > 0) {
+      const wherePayments = {
+        tenantId: { in: tenantIds },
+        isSecurityDeposit: false,
+      };
+
+      if (startDate || endDate) {
+        wherePayments.paymentDate = {};
+        if (startDate) wherePayments.paymentDate.gte = startDate;
+        if (endDate) wherePayments.paymentDate.lte = endDate;
+      }
+
+      // Get all payments for these tenants
+      const paymentsByTenant = await prisma.tenantPayment.groupBy({
+        by: ["tenantId"],
+        where: wherePayments,
+        _sum: {
+          amount: true,
+        },
+      });
+
+      const paymentMap = {};
+      paymentsByTenant.forEach((p) => {
+        paymentMap[p.tenantId] = p._sum.amount || 0;
+      });
+
+      for (const tenant of tenants) {
+        const paid = paymentMap[tenant.id] || 0;
+
+        const targetDate = endDate ? new Date(endDate) : new Date();
+        const expected = calculateTenantRentDue(tenant, targetDate);
+        const pending = Math.max(0, expected - paid);
+
+        totalReceived += paid;
+        totalPending += pending;
+      }
+    }
+
+    // Room filters based on property ownership
+    const roomWhere = {
+      deletedAt: null,
     };
-
-    if (startDate || endDate) {
-      wherePayments.paymentDate = {};
-      if (startDate) wherePayments.paymentDate.gte = startDate;
-      if (endDate) wherePayments.paymentDate.lte = endDate;
-    }
-
-    // Get all payments for these tenants
-    const paymentsByTenant = await prisma.tenantPayment.groupBy({
-      by: ["tenantId"],
-      where: wherePayments,
-      _sum: {
-        amount: true,
-      },
-    });
-
-    const paymentMap = {};
-    paymentsByTenant.forEach((p) => {
-      paymentMap[p.tenantId] = p._sum.amount || 0;
-    });
-
-    for (const tenant of tenants) {
-      const paid = paymentMap[tenant.id] || 0;
-
-      // Calculate expected amount using 30-day period logic
-      const startYear = new Date(tenant.contractStartDate).getUTCFullYear();
-      const startMonth = new Date(tenant.contractStartDate).getUTCMonth();
-      const startDay = new Date(tenant.contractStartDate).getUTCDate();
-      const startDateUTC = Date.UTC(startYear, startMonth, startDay);
-
-      const targetDate = endDate ? new Date(endDate) : new Date();
-      const todayUTC = Date.UTC(
-        targetDate.getUTCFullYear(),
-        targetDate.getUTCMonth(),
-        targetDate.getUTCDate(),
-      );
-
-      const diffTime = Math.max(0, todayUTC - startDateUTC);
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-      const periods = Math.floor(diffDays / 30) + 1;
-
-      const expected = tenant.rentAmount * periods;
-      const pending = Math.max(0, expected - paid);
-
-      totalReceived += paid;
-      totalPending += pending;
-    }
-
-    // Get total rooms
-    const totalRooms = await prisma.room.count({
-      where: {
-        deletedAt: null,
-      },
-    });
-
-    // Get total vacant rooms
-    const totalVacantRooms = await prisma.room.count({
-      where: {
-        deletedAt: null,
-        tenants: {
-          none: {
-            status: "active",
-            isDeleted: false,
+    if (!isSuperAdmin(req.user)) {
+      roomWhere.OR = [
+        {
+          property: {
+            OR: [
+              { createdById: { in: accessScopeIds } },
+              { ownerId: { in: accessScopeIds } },
+            ],
           },
         },
-      },
+        {
+          floor: {
+            property: {
+              OR: [
+                { createdById: { in: accessScopeIds } },
+                { ownerId: { in: accessScopeIds } },
+              ],
+            },
+          },
+        },
+      ];
+    }
+
+    const totalRooms = await prisma.room.count({
+      where: roomWhere,
     });
 
-    const totalOccupiedRooms = totalRooms - totalVacantRooms;
-
-    // Get total pending repairs
-    const totalPendingRepairs = await prisma.repairRequest.count({
-      where: {
-        status: "Pending",
-        deletedAt: null,
+    const vacantRoomWhere = {
+      ...roomWhere,
+      tenants: {
+        none: {
+          status: "active",
+          isDeleted: false,
+        },
       },
+    };
+
+    const totalVacantRooms = await prisma.room.count({
+      where: vacantRoomWhere,
+    });
+
+    const totalOccupiedRooms = totalRooms > 0 ? Math.max(0, totalRooms - totalVacantRooms) : 0;
+
+    // Count requests that still need follow-up for this admin's properties.
+    const repairWhere = {
+      status: { notIn: ["Resolved", "Rejected", "Cancelled"] },
+      deletedAt: null,
+    };
+    if (!isSuperAdmin(req.user)) {
+      repairWhere.property = {
+        OR: [
+          { createdById: { in: accessScopeIds } },
+          { ownerId: { in: accessScopeIds } },
+        ],
+      };
+    }
+
+    const totalPendingRepairs = await prisma.repairRequest.count({
+      where: repairWhere,
     });
 
     res.status(200).json({
@@ -215,6 +357,7 @@ export const getPaymentHistory = async (req, res) => {
       page = 1,
       limit = 20,
     } = req.query;
+    const accessScopeIds = getAccessScopeIds(req.user);
 
     const where = {};
 
@@ -229,6 +372,43 @@ export const getPaymentHistory = async (req, res) => {
       where.paymentMethod = paymentMethod;
     } else {
       where.isSecurityDeposit = false;
+    }
+
+    // Role-based validation
+    if (!isSuperAdmin(req.user)) {
+      const adminProperties = await prisma.property.findMany({
+        where: {
+          OR: [
+            { createdById: { in: accessScopeIds } },
+            { ownerId: { in: accessScopeIds } },
+          ],
+        },
+        select: { id: true },
+      });
+      const propertyIds = adminProperties.map((property) => property.id);
+
+      where.OR = [
+        { propertyId: { in: propertyIds } },
+        { room: { propertyId: { in: propertyIds } } },
+        { lease: { propertyId: { in: propertyIds } } },
+        {
+          tenant: {
+            OR: [
+              { propertyId: { in: propertyIds } },
+              { assignedRoom: { propertyId: { in: propertyIds } } },
+              {
+                property: {
+                  OR: [
+                    { createdById: { in: accessScopeIds } },
+                    { ownerId: { in: accessScopeIds } },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+        { createdById: { in: accessScopeIds } },
+      ];
     }
 
     const payments = await prisma.tenantPayment.findMany({
@@ -248,7 +428,7 @@ export const getPaymentHistory = async (req, res) => {
     // Format for the table
     const formattedPayments = payments.map((payment) => ({
       id: payment.id,
-      name: payment.tenant.name,
+      name: payment.tenant?.name || "N/A",
       room: payment.room?.number || "N/A",
       date: payment.paymentDate,
       amount: payment.amount,
@@ -279,15 +459,13 @@ export const getPaymentHistory = async (req, res) => {
   }
 };
 
-// @desc    Get outstanding payments breakdown
-// @route   GET /api/analytics/outstanding-breakdown
-
 // @desc    Get property analytics (revenue, occupancy)
 // @route   GET /api/analytics/property-analytics
 // @access  Private
 export const getPropertyAnalytics = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
+    const accessScopeIds = getAccessScopeIds(req.user);
 
     let paymentWhere = undefined;
     if (startDate || endDate) {
@@ -296,20 +474,47 @@ export const getPropertyAnalytics = async (req, res) => {
       if (endDate) paymentWhere.paymentDate.lte = endDate;
     }
 
+    const propWhere = {
+      deletedAt: null,
+    };
+
+    // Role-based validation: Admins only see their own properties
+    if (!isSuperAdmin(req.user)) {
+      propWhere.OR = [
+        { createdById: { in: accessScopeIds } },
+        { ownerId: { in: accessScopeIds } },
+      ];
+    }
+
     const properties = await prisma.property.findMany({
-      include: {
+      where: propWhere,
+      select: {
+        id: true,
+        name: true,
         rooms: {
-          include: {
-            tenantPayments: paymentWhere ? { where: paymentWhere } : true,
-            tenants: { where: { deletedAt: null, status: "active" } },
+          select: {
+            tenantPayments: {
+              ...(paymentWhere ? { where: paymentWhere } : {}),
+              select: { amount: true, isSecurityDeposit: true },
+            },
+            tenants: {
+              where: { deletedAt: null, status: "active" },
+              select: { id: true },
+            },
           },
         },
         floors: {
-          include: {
+          select: {
             rooms: {
-              include: {
-                tenantPayments: paymentWhere ? { where: paymentWhere } : true,
-                tenants: { where: { deletedAt: null, status: "active" } },
+              select: {
+                tenantPayments: {
+                  ...(paymentWhere ? { where: paymentWhere } : {}),
+                  select: { amount: true, isSecurityDeposit: true },
+                },
+                tenants: {
+                  where: { deletedAt: null, status: "active" },
+                  select: { id: true },
+                },
               },
             },
           },
@@ -328,7 +533,7 @@ export const getPropertyAnalytics = async (req, res) => {
             totalUnits++;
             if (room.tenants && room.tenants.length > 0) occupiedUnits++;
 
-            const roomRevenue = room.tenantPayments
+            const roomRevenue = (room.tenantPayments || [])
               .filter((p) => !p.isSecurityDeposit)
               .reduce((sum, p) => sum + p.amount, 0);
             totalRevenue += roomRevenue;

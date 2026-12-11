@@ -1,4 +1,10 @@
 import { prisma } from "../config/database.js";
+import { getEffectivePermissions } from "../utils/userPermissions.js";
+import {
+  createQatarIdVerificationRequest,
+  notifyProfileChange,
+} from "./verificationController.js";
+import { parseStaffDepartments } from "../utils/staffDepartments.js";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
@@ -28,6 +34,13 @@ export const register = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "Please provide name, email, and password",
+      });
+    }
+
+    if (role === "admin") {
+      return res.status(403).json({
+        success: false,
+        message: "Property Admin accounts must use the subscription registration flow.",
       });
     }
 
@@ -181,12 +194,13 @@ export const login = async (req, res) => {
         name: user.name,
         email: user.email,
         role: user.role,
-        permissions: [...new Set([
-          ...(user.permissions || []),
-          ...(user.appRole?.permissions || [])
-        ])],
+        permissions: getEffectivePermissions(user),
         employeeId: user.employeeId,
         ownerId: user.ownerId,
+        appRoleId: user.appRoleId,
+        roleName: user.appRole?.name ?? null,
+        department: parseStaffDepartments(user.department).join(", "),
+        departments: parseStaffDepartments(user.department),
       },
     });
   } catch (error) {
@@ -270,12 +284,12 @@ export const getMe = async (req, res) => {
         phone: user.phone,
         qatarId: user.qatarId,
         role: user.role,
-        permissions: [...new Set([
-          ...(user.permissions || []),
-          ...(user.appRole?.permissions || [])
-        ])],
+        permissions: getEffectivePermissions(user),
         employeeId: user.employeeId,
-        department: user.department,
+        appRoleId: user.appRoleId,
+        roleName: user.appRole?.name ?? null,
+        department: parseStaffDepartments(user.department).join(", "),
+        departments: parseStaffDepartments(user.department),
         passportFrontDoc: user.passportFrontDoc || [],
         passportBackDoc: user.passportBackDoc || [],
         qatarIdDoc: user.qatarIdDoc || [],
@@ -322,7 +336,7 @@ export const logout = async (req, res) => {
 // @access  Private
 export const updateProfile = async (req, res) => {
   try {
-    const { name, email, phone, department, currentPassword, newPassword, qatarId } = req.body;
+    const { name, email, phone, currentPassword, newPassword, qatarId } = req.body;
     
     // Check if user exists
     const user = await prisma.user.findUnique({
@@ -354,12 +368,35 @@ export const updateProfile = async (req, res) => {
       }
     }
 
+    const nextQatarId = qatarId !== undefined ? (qatarId ? qatarId.toString().trim() : null) : undefined;
+    const isCustomer = user.role === "customer";
+    const qatarIdChanged =
+      isCustomer &&
+      nextQatarId !== undefined &&
+      nextQatarId !== null &&
+      nextQatarId !== (user.qatarId || null);
+
+    let qatarIdVerificationPending = false;
+    if (qatarIdChanged) {
+      await createQatarIdVerificationRequest({
+        subjectType: "customer",
+        userId: user.id,
+        requestedQatarId: nextQatarId,
+        subjectName: name || user.name,
+      });
+      qatarIdVerificationPending = true;
+    }
+
+    const changedFields = [];
+    if (name && name !== user.name) changedFields.push("name");
+    if (email && email !== user.email) changedFields.push("email");
+    if (phone !== undefined && phone !== user.phone) changedFields.push("phone");
+
     let updatedData = {
       name: name || user.name,
       email: email || user.email,
       phone: phone !== undefined ? phone : user.phone,
-      department: department !== undefined ? department : user.department,
-      ...(qatarId !== undefined ? { qatarId: qatarId ? qatarId.toString().trim() : null } : {}),
+      ...(!isCustomer && nextQatarId !== undefined ? { qatarId: nextQatarId } : {}),
       updatedAt: new Date().toISOString()
     };
 
@@ -374,20 +411,31 @@ export const updateProfile = async (req, res) => {
       include: { appRole: true }
     });
 
+    if (isCustomer && changedFields.length > 0) {
+      await notifyProfileChange({
+        subjectType: "customer",
+        subjectName: updatedUser.name,
+        changedFields,
+      });
+    }
+
     res.status(200).json({
       success: true,
-      message: "Profile updated successfully",
+      qatarIdVerificationPending,
+      message: qatarIdVerificationPending
+        ? "Profile updated. Qatar ID change has been submitted for Super Admin verification."
+        : "Profile updated successfully",
       user: {
         id: updatedUser.id,
         name: updatedUser.name,
         email: updatedUser.email,
         role: updatedUser.role,
-        permissions: [...new Set([
-          ...(updatedUser.permissions || []),
-          ...(updatedUser.appRole?.permissions || [])
-        ])],
+        permissions: getEffectivePermissions(updatedUser),
         employeeId: updatedUser.employeeId,
-        department: updatedUser.department,
+        appRoleId: updatedUser.appRoleId,
+        roleName: updatedUser.appRole?.name ?? null,
+        department: parseStaffDepartments(updatedUser.department).join(", "),
+        departments: parseStaffDepartments(updatedUser.department),
         phone: updatedUser.phone
       }
     });
@@ -825,6 +873,20 @@ export const uploadCustomerDocuments = async (req, res) => {
       ...(docType === "otherDocs" ? singleDocUrls : []),
     ];
 
+    let qatarIdVerificationPending = false;
+    if (newQatarId.length > 0) {
+      await createQatarIdVerificationRequest({
+        subjectType: "customer",
+        userId: user.id,
+        requestedQatarIdDoc: newQatarId,
+        subjectName: user.name,
+      });
+      qatarIdVerificationPending = true;
+    }
+
+    const otherUploadedCount =
+      newPassportFront.length + newPassportBack.length + newOtherDocs.length;
+
     const updatedUser = await prisma.user.update({
       where: { id: userId },
       data: {
@@ -836,15 +898,25 @@ export const uploadCustomerDocuments = async (req, res) => {
           ...(user.passportBackDoc || []),
           ...newPassportBack,
         ],
-        qatarIdDoc: [...(user.qatarIdDoc || []), ...newQatarId],
         otherDocs: [...(user.otherDocs || []), ...newOtherDocs],
         updatedAt: new Date().toISOString(),
       },
     });
 
+    if (otherUploadedCount > 0) {
+      await notifyProfileChange({
+        subjectType: "customer",
+        subjectName: user.name,
+        changedFields: ["documents"],
+      });
+    }
+
     res.status(200).json({
       success: true,
-      message: "Documents uploaded successfully",
+      qatarIdVerificationPending,
+      message: qatarIdVerificationPending
+        ? "Qatar ID document submitted for Super Admin verification."
+        : "Documents uploaded successfully",
       documents: {
         passportFrontDoc: updatedUser.passportFrontDoc || [],
         passportBackDoc: updatedUser.passportBackDoc || [],
